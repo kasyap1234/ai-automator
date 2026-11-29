@@ -406,7 +406,7 @@ async def _api_get_retry(
     sem: asyncio.Semaphore,
     path: str,
     params: dict[str, Any] | None = None,
-    max_attempts: int = 6,
+    max_attempts: int = 10,
     limiter: _RateLimiter | None = None,
 ) -> dict[str, Any]:
     for attempt in range(1, max_attempts + 1):
@@ -423,7 +423,9 @@ async def _api_get_retry(
                         retry_after = float(resp.headers.get("Retry-After", 0))
                     except (TypeError, ValueError):
                         retry_after = 0.0
-                    await asyncio.sleep(max(2.0 * attempt, retry_after))
+                    # Upstox caps ~2000 requests / 30 min per user: a burst of 429s means the
+                    # rolling window is full, so wait long enough for it to drain.
+                    await asyncio.sleep(max(min(30.0 * attempt, 180.0), retry_after))
                     continue
                 if resp.status_code in {500, 502, 503, 504}:
                     if attempt == max_attempts:

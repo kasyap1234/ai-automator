@@ -1,0 +1,120 @@
+from datetime import date, timedelta
+
+import pandas as pd
+import pytest
+
+from ai_automator.backtest.daily_market import DailyMarket, bs_price, implied_vol
+
+
+def test_implied_vol_round_trip():
+    for call in (True, False):
+        px = bs_price(24000, 24100, 5 / 365, 0.14, call)
+        iv = implied_vol(px, 24000, 24100, 5 / 365, call)
+        assert iv == pytest.approx(14.0, abs=0.01)
+    assert implied_vol(0.0, 24000, 24100, 5 / 365, True) is None
+
+
+def _synthetic(tmp_path, n_days=30):
+    rows = []
+    d = date(2025, 1, 6)
+    days = []
+    while len(days) < n_days:
+        if d.weekday() < 5:
+            days.append(d)
+        d += timedelta(days=1)
+    expiries = [x for x in days if x.weekday() == 3] + [days[-1] + timedelta(days=7)]
+    for i, day in enumerate(days):
+        spot = 24000 + 20 * i
+        exp = next(e for e in expiries if e >= day)
+        rows.append(
+            dict(
+                date=day,
+                inst="IDF",
+                symbol="NIFTY",
+                expiry=exp,
+                strike=float("nan"),
+                option_type="",
+                open=spot + 40,
+                high=spot + 140,
+                low=spot - 60,
+                close=spot + 50,
+                underlying=spot,
+                oi=1000,
+                volume=5000,
+                lot_size=75,
+            )
+        )
+        t = max(1, (exp - day).days) / 365
+        for k in range(23000, 25100, 50):
+            for ot in ("CE", "PE"):
+                px = max(0.05, round(bs_price(spot, k, t, 0.15, ot == "CE"), 2))
+                rows.append(
+                    dict(
+                        date=day,
+                        inst="IDO",
+                        symbol="NIFTY",
+                        expiry=exp,
+                        strike=float(k),
+                        option_type=ot,
+                        open=px,
+                        high=px,
+                        low=px,
+                        close=px,
+                        underlying=spot,
+                        oi=100,
+                        volume=10,
+                        lot_size=75,
+                    )
+                )
+    path = tmp_path / "fo.parquet"
+    pd.DataFrame(rows).to_parquet(path, index=False)
+    return path, days
+
+
+def test_daily_market_snapshots_context_and_quotes(tmp_path):
+    path, days = _synthetic(tmp_path)
+    mkt = DailyMarket(path)
+    assert mkt.trading_days == days
+    day = days[-3]
+    o, c = mkt.day_bar_closes("NIFTY", day)
+    assert (o.hour, o.minute, c.hour, c.minute) == (9, 15, 15, 15)
+    # entry fill stays on the triggering print, not the next one
+    assert mkt.snapshot_at_or_after("NIFTY", c + pd.Timedelta(minutes=5)) == c
+    assert mkt.snapshot_at_or_after("NIFTY", o + pd.Timedelta(minutes=5)) == o
+    # no intraday decisions: context only at the close snapshot
+    assert mkt.context("NIFTY", o) is None
+    ctx = mkt.context("NIFTY", c)
+    assert ctx is not None and ctx.atm_iv == pytest.approx(15.0, abs=0.5)
+    assert ctx.d_trend == 1 and ctx.strike_step == 50
+    # daily bars hide today; the 5m proxy shows open at 09:15 and close at 15:15
+    assert mkt.closed("NIFTY", "1d", c).index[-1] < day
+    assert float(mkt.closed("NIFTY", "5m", o)["close"].iloc[0]) < float(
+        mkt.closed("NIFTY", "5m", c)["close"].iloc[0]
+    )
+    chain = mkt.chain_at("NIFTY", c)
+    row = chain.iloc[0]
+    bid, ask, ltp = mkt.quote[(row["contract_symbol"], c.value)]
+    assert bid <= ltp <= ask and ask - bid >= 0.1 - 1e-9
+
+
+def test_daily_market_runs_through_engine(tmp_path):
+    from ai_automator.backtest.engine import EngineConfig, run_playbook_backtest
+    from ai_automator.config import load_config
+    from ai_automator.strategies.playbook import PlaybookParams
+
+    path, _ = _synthetic(tmp_path, 40)
+    mkt = DailyMarket(path)
+    cfg = load_config("config/settings.example.yaml")
+    ec = EngineConfig(
+        name="t", risk=cfg.risk, params=PlaybookParams(enabled=("SWING_CREDIT", "SWING_TREND"))
+    )
+    r = run_playbook_backtest(mkt, cfg, ec)
+    assert r.trades, "steady uptrend should produce positional trades"
+    assert all(t.holding == "swing" for t in r.trades)
+    assert {t.exit_reason for t in r.trades} <= {
+        "STOP",
+        "TARGET",
+        "TIME_EXPIRY",
+        "TIME_MAX_HOLD",
+        "END_OF_TEST",
+    }

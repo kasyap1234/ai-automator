@@ -156,10 +156,16 @@ def test_swing_credit_side_follows_daily_trend(d_trend, structure, call, put) ->
 
 
 def test_swing_trend_daily_breakout() -> None:
-    ctx = _ctx(minutes_since_open=335, d_high20=24_150.0, d_low20=23_500.0, d_atr=200.0, dte=6)
+    ctx = _ctx(minutes_since_open=335, d_high20=24_050.0, d_low20=23_500.0, d_atr=200.0, dte=6)
     ((intent, _),) = generate_intents(ctx, DayMemory(), ONLY("SWING_TREND"))
     assert intent.direction == PositionDirection.BULLISH and intent.stop_on_close_only
     assert intent.stop_low == pytest.approx(24_000.0)
+    # a marginal break (< 0.5 d_ATR beyond the 20d high) is filtered as likely chop
+    marginal = _ctx(minutes_since_open=335, d_high20=24_150.0, d_low20=23_500.0, d_atr=200.0)
+    assert generate_intents(marginal, DayMemory(), ONLY("SWING_TREND")) == []
+    # ...and so is a breakout without an aligned daily trend
+    flat = _ctx(minutes_since_open=335, d_high20=24_050.0, d_atr=200.0, d_trend=0, dte=6)
+    assert generate_intents(flat, DayMemory(), ONLY("SWING_TREND")) == []
 
 
 def _chain(spot: float = 24_200.0, expiry: str = "2026-11-30") -> pd.DataFrame:

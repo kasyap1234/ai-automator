@@ -24,3 +24,6 @@ data/upstox_nse_instruments.json.gz
 data/*_work*/
 data/**/charts/
 *.parquet
+
+# NSE bhavcopy archives and derived dataset
+data/nse_bhavcopy/

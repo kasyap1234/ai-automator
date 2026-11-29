@@ -73,14 +73,14 @@ class TradeIntent:
 @dataclass(frozen=True)
 class PlaybookParams:
     # Off by default after backtests: RANGE_CONDOR (too little intraday theta; lost on trend
-    # days) and GAP_FADE (lost in both halves on indices). Code kept for re-testing.
+    # days), GAP_FADE (lost in both halves on indices) and SWING_REVERSION (lost in both
+    # halves of the 2.4-year NSE bhavcopy test). Code kept for re-testing.
     enabled: tuple[str, ...] = (
         "TREND_ORB",
         "TREND_PULLBACK",
         "RANGE_FADE",
         "RS_MOMENTUM",
         "SWING_CREDIT",
-        "SWING_REVERSION",
         "SWING_TREND",
     )
     target_r: float = 2.0
@@ -120,14 +120,14 @@ class PlaybookParams:
     condor_stop_mult: float = 1.5
     # SWING_CREDIT (positional premium selling, overnight theta)
     sc_entry_min: int = 330  # 14:45 after 09:15
-    sc_min_dte: int = 1
-    sc_max_dte: int = 7
+    sc_min_dte: int = 2  # 2.4y test: DTE 1 flat, 5-7 lost
+    sc_max_dte: int = 5
     sc_em_mult: float = 0.8  # shorts at this many expected moves to expiry from spot
     sc_wing_steps: int = 4
     sc_take_pct: float = 0.5
-    sc_stop_mult: float = 2.5
+    sc_stop_mult: float = 2.0
     sc_exit_days_before_expiry: int = 0  # 0 = flatten at the open on expiry day
-    sc_min_iv: float | None = None
+    sc_min_iv: float | None = 11.0  # premium below ~11 IV lost money
     # SWING_TREND (daily breakout debit spread)
     st_entry_min: int = 330
     st_min_dte: int = 3
@@ -137,6 +137,10 @@ class PlaybookParams:
     st_max_hold_days: int = 5
     st_min_iv: float | None = None  # positional breakouts worked across IV regimes
     st_stop_close_only: bool = True
+    # trend-quality filters: flat months were where SWING_TREND lost (2.4y walk-forward)
+    st_min_break_datr: float = 0.5  # close beyond the 20d extreme by this many d_ATR
+    st_min_vol_ratio: float | None = None  # 5d/20d range expansion required
+    st_strict_d_trend: bool = True  # require d_trend aligned (not merely non-opposed)
     # GAP_FADE (intraday): failed opening gap back toward previous close
     gf_min_gap_pct_index: float = 0.5
     gf_min_gap_pct_stock: float = 1.0
@@ -430,11 +434,15 @@ def _swing_trend(ctx: MarketContext, p: PlaybookParams) -> TradeIntent | None:
         return None
     if p.st_min_iv is not None and ctx.atm_iv is not None and ctx.atm_iv < p.st_min_iv:
         return None
-    if ctx.spot > ctx.d_high20 and ctx.d_trend >= 0 and ctx.h1_trend > 0:
+    if p.st_min_vol_ratio is not None and ctx.vol_ratio < p.st_min_vol_ratio:
+        return None
+    brk = p.st_min_break_datr * ctx.d_atr
+    min_dt = 1 if p.st_strict_d_trend else 0
+    if ctx.spot > ctx.d_high20 + brk and ctx.d_trend >= min_dt and ctx.h1_trend > 0:
         direction = BULL
         stop = ctx.spot - p.st_stop_datr * ctx.d_atr
         target = ctx.spot + p.st_target_r * (ctx.spot - stop)
-    elif ctx.spot < ctx.d_low20 and ctx.d_trend <= 0 and ctx.h1_trend < 0:
+    elif ctx.spot < ctx.d_low20 - brk and ctx.d_trend <= -min_dt and ctx.h1_trend < 0:
         direction = BEAR
         stop = ctx.spot + p.st_stop_datr * ctx.d_atr
         target = ctx.spot - p.st_target_r * (stop - ctx.spot)

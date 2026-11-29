@@ -104,7 +104,7 @@ storage:
 runtime:
   # "rules" = deterministic backtested playbook (no LLM calls). "ai" = LLM debate graph (off).
   decision_engine: "rules"
-  rules_symbols: ["NIFTY", "BANKNIFTY"]  # widen after the 24-symbol universe backtest
+  rules_symbols: ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"]  # stocks lost on positional trend (2.4y NSE test)
   enable_final_synthesis: true
   bypass_screener: true
   enable_live_context: true
