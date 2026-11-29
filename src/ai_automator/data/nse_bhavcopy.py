@@ -201,12 +201,18 @@ def _main() -> None:
     b = sub.add_parser("build")
     b.add_argument("--symbols", nargs="*", default=[*EXPANDED_UNIVERSE, "SENSEX"])
     sub.add_parser("build-old")
+    sub.add_parser("build-old-stocks")
     args = ap.parse_args()
     if args.cmd == "download":
         stats = download_range(args.start, args.end, pause_s=args.pause, exchange=args.exchange)
         print(stats, flush=True)
     elif args.cmd == "build-old":
         print(f"rows: {build_old_dataset()}", flush=True)
+    elif args.cmd == "build-old-stocks":
+        from ai_automator.data.upstox_backfill import FNO_STOCK_SECTORS
+
+        n = build_old_dataset(out_path=OLD_STOCK_DATASET, symbols=set(FNO_STOCK_SECTORS))
+        print(f"rows: {n}", flush=True)
     else:
         print(f"rows: {build_dataset(args.symbols)}", flush=True)
 
@@ -214,6 +220,16 @@ def _main() -> None:
 # ---------------------------------------------------------------------------- pre-UDiFF format
 _OLD_INDEX_SYMBOLS = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"}
 OLD_DATASET = Path("data/nse_bhavcopy/fo_daily_old.parquet")
+OLD_STOCK_DATASET = Path("data/nse_bhavcopy/fo_daily_old_stk.parquet")
+_OLD_INST = {"FUTIDX": "IDF", "OPTIDX": "IDO", "FUTSTK": "STF", "OPTSTK": "STO"}
+
+
+def _nice_lot(raw: float, is_index: bool) -> int:
+    """Round a turnover-implied lot to how NSE sets them (index: x5; stocks: x25 above 100)."""
+    if is_index:
+        return int(round(raw / 5.0) * 5)
+    step = 25 if raw >= 100 else (5 if raw >= 20 else 1)
+    return int(max(1, round(raw / step) * step))
 
 
 def _parity_spot(opts: pd.DataFrame, today: date, fut_px: float, r: float = 0.03) -> float | None:
@@ -260,7 +276,9 @@ def read_old_day(
     """
     df = pd.read_csv(path)
     df.columns = [c.strip() for c in df.columns]
-    df = df[df["INSTRUMENT"].isin(["FUTIDX", "OPTIDX"]) & df["SYMBOL"].isin(symbols)].copy()
+    df["INSTRUMENT"] = df["INSTRUMENT"].astype(str).str.strip()
+    df["SYMBOL"] = df["SYMBOL"].astype(str).str.strip()
+    df = df[df["INSTRUMENT"].isin(list(_OLD_INST)) & df["SYMBOL"].isin(symbols)].copy()
     if df.empty:
         return pd.DataFrame()
     df["date"] = _old_dates(df["TIMESTAMP"])
@@ -268,11 +286,11 @@ def read_old_day(
     out = pd.DataFrame(
         {
             "date": df["date"],
-            "inst": df["INSTRUMENT"].map({"FUTIDX": "IDF", "OPTIDX": "IDO"}),
+            "inst": df["INSTRUMENT"].map(_OLD_INST),
             "symbol": df["SYMBOL"],
             "expiry": df["expiry"],
             "strike": df["STRIKE_PR"].astype(float),
-            "option_type": df["OPTION_TYP"].where(df["INSTRUMENT"] == "OPTIDX", ""),
+            "option_type": df["OPTION_TYP"].where(df["INSTRUMENT"].str.startswith("OPT"), ""),
             "open": df["OPEN"].astype(float),
             "high": df["HIGH"].astype(float),
             "low": df["LOW"].astype(float),
@@ -283,16 +301,16 @@ def read_old_day(
         }
     )
     keep = []
-    for _sym, g in out.groupby("symbol"):
+    for sym, g in out.groupby("symbol"):
         today = g["date"].iloc[0]
-        futs = g[g["inst"] == "IDF"]
-        opts = g[g["inst"] == "IDO"]
+        futs = g[g["inst"].isin(["IDF", "STF"])]
+        opts = g[g["inst"].isin(["IDO", "STO"])]
         if futs.empty or opts.empty:
             continue
         f = futs.sort_values("volume").iloc[-1]
         avg_px = (f["open"] + f["high"] + f["low"] + f["close"]) / 4.0
         lot = (
-            round(f["value_lakh"] * 1e5 / (f["volume"] * avg_px) / 5.0) * 5
+            _nice_lot(f["value_lakh"] * 1e5 / (f["volume"] * avg_px), sym in _OLD_INDEX_SYMBOLS)
             if f["volume"] > 0 and avg_px > 0
             else None
         )

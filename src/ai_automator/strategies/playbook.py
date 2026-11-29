@@ -210,6 +210,9 @@ class PlaybookParams:
     rs_last_entry_min: int = 225  # 13:00
     # checklist
     event_block_minutes: int = 60
+    # Skip C2 for CONTRARIAN strategies. Off: it helped on 2010-19 but failed the 2020-26
+    # confirmation - C2 is what stopped PANIC_PUT selling puts into the March 2020 crash.
+    c2_exempt_contrarian: bool = False
     premium_event_block_days: int = 0  # >0: no new positional credit within N days of a HIGH event
     wall_room_r: float = 1.0
     checklist: bool = True
@@ -791,6 +794,10 @@ STRATEGIES = {
     "RS_MOMENTUM": _rs_momentum,
 }
 
+# Contrarian by design: buying into a downtrend (or selling into an uptrend) is the thesis,
+# so checklist C2 ("fighting both the daily and hourly trend") does not apply to them.
+CONTRARIAN = {"PANIC_PUT"}
+
 ONE_SHOT_PER_DAY = {
     "RANGE_CONDOR",
     "SWING_CREDIT",
@@ -832,9 +839,10 @@ def checklist_violations(
                 out.append(f"C1b HIGH event in {ahead}d while holding short premium")
                 break
     # C2 directional trade fighting BOTH daily and hourly trend
-    if intent.direction == BULL and ctx.d_trend < 0 and ctx.h1_trend < 0:
+    contrarian = p.c2_exempt_contrarian and intent.strategy in CONTRARIAN
+    if not contrarian and intent.direction == BULL and ctx.d_trend < 0 and ctx.h1_trend < 0:
         out.append("C2 long against both 1d and 1h downtrend")
-    if intent.direction == BEAR and ctx.d_trend > 0 and ctx.h1_trend > 0:
+    if not contrarian and intent.direction == BEAR and ctx.d_trend > 0 and ctx.h1_trend > 0:
         out.append("C2 short against both 1d and 1h uptrend")
     # C3 OI wall leaves < wall_room_r of room (trend trades only; fades target TWAP)
     if intent.strategy.startswith("TREND"):
