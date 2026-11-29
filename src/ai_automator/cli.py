@@ -215,6 +215,7 @@ def _cmd_smoke_test(
     cfg.charts.output_dir = str(base / "charts")
     cfg.storage.sqlite_path = str(base / "smoke.db")
     cfg.telegram.enabled = False
+    cfg.runtime.decision_engine = "ai"  # this command exercises the (optional) AI debate path
 
     rec_dir, as_of = build_sample_smoke_recording(base / "recording")
     provider = ParquetReplayProvider(rec_dir, clock=ReplayClock(as_of))
