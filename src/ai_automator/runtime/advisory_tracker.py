@@ -1,0 +1,514 @@
+"""SQLite-backed tracker for Telegram strategy advisories: exit/trail alerts & EOD scorecard."""
+
+from __future__ import annotations
+
+import sqlite3
+from datetime import date, datetime, time, timedelta
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel
+
+from ai_automator.interfaces.telegram import StrategyAdvisory
+
+
+class TrackedAdvisory(BaseModel):
+    advisory_id: int
+    trading_date: date
+    created_at: datetime
+    underlying: str
+    regime: str
+    action: str
+    direction: str
+    verdict_label: str
+    entry_spot: float
+    invalidation_low: float | None = None
+    invalidation_high: float | None = None
+    target_price: float | None = None
+    approved_lots: int = 0
+    position_size_scale: float = 1.0
+    user_took: bool = False
+    trail_alert_sent: bool = False
+    status: str = "OPEN"  # OPEN | CLOSED
+    outcome: str = ""  # WIN | LOSS | FLAT | EOD_CLOSED
+    estimated_r: float = 0.0
+    exit_spot: float | None = None
+    exit_reason: str = ""
+    product: str = "MIS"
+    strategy: str = ""
+    expiry: date | None = None
+
+
+class AdvisoryAlert(BaseModel):
+    advisory_id: int
+    underlying: str
+    title: str
+    body: str
+    urgent: bool = False
+
+
+class AdvisoryTracker:
+    """Tracks emitted advisories, sends live SL/Trail/Target alerts, and builds AI scorecards."""
+
+    def __init__(self, sqlite_path: str | Path) -> None:
+        self.db_path = Path(sqlite_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS tracked_advisories (
+                    advisory_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    trading_date TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    underlying TEXT NOT NULL,
+                    regime TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    direction TEXT NOT NULL,
+                    verdict_label TEXT NOT NULL,
+                    entry_spot REAL NOT NULL,
+                    invalidation_low REAL,
+                    invalidation_high REAL,
+                    target_price REAL,
+                    approved_lots INTEGER NOT NULL DEFAULT 0,
+                    position_size_scale REAL NOT NULL DEFAULT 1.0,
+                    user_took INTEGER NOT NULL DEFAULT 0,
+                    trail_alert_sent INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'OPEN',
+                    outcome TEXT NOT NULL DEFAULT '',
+                    estimated_r REAL NOT NULL DEFAULT 0.0,
+                    exit_spot REAL,
+                    exit_reason TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(tracked_advisories)")}
+            for name, ddl in (
+                ("product", "TEXT NOT NULL DEFAULT 'MIS'"),
+                ("strategy", "TEXT NOT NULL DEFAULT ''"),
+                ("expiry", "TEXT"),
+            ):
+                if name not in cols:
+                    conn.execute(f"ALTER TABLE tracked_advisories ADD COLUMN {name} {ddl}")
+
+    def record_advisory(
+        self,
+        advisory: StrategyAdvisory,
+        entry_spot: float,
+        auto_track: bool = True,
+    ) -> int:
+        """Persist a TAKE_TRADE or NO_TRADE advisory for live monitoring & EOD scoring."""
+        is_open = advisory.should_trade and advisory.verdict_label == "TAKE_TRADE"
+        status = "OPEN" if is_open else "CLOSED"
+        user_took = 1 if (is_open and auto_track) else 0
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO tracked_advisories (
+                    trading_date, created_at, underlying, regime, action, direction,
+                    verdict_label, entry_spot, invalidation_low, invalidation_high,
+                    target_price, approved_lots, position_size_scale, user_took, status,
+                    product, strategy, expiry
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    advisory.timestamp.date().isoformat(),
+                    advisory.timestamp.isoformat(),
+                    advisory.underlying,
+                    advisory.regime,
+                    advisory.action,
+                    advisory.direction,
+                    advisory.verdict_label,
+                    entry_spot,
+                    advisory.invalidation_low,
+                    advisory.invalidation_high,
+                    advisory.target_price,
+                    advisory.approved_lots,
+                    advisory.position_size_scale,
+                    user_took,
+                    status,
+                    advisory.product,
+                    advisory.strategy,
+                    advisory.expiry,
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def mark_user_took(self, symbol: str | None = None) -> str:
+        """Handle Telegram /took [SYMBOL] command to confirm active alert tracking."""
+        with self._connect() as conn:
+            if symbol:
+                row = conn.execute(
+                    """
+                    SELECT advisory_id, underlying, action FROM tracked_advisories
+                    WHERE status = 'OPEN' AND UPPER(underlying) = UPPER(?)
+                    ORDER BY advisory_id DESC LIMIT 1
+                    """,
+                    (symbol.strip(),),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT advisory_id, underlying, action FROM tracked_advisories
+                    WHERE status = 'OPEN'
+                    ORDER BY advisory_id DESC LIMIT 1
+                    """
+                ).fetchone()
+            if row is None:
+                return "No open advisory found to track."
+            conn.execute(
+                "UPDATE tracked_advisories SET user_took = 1 WHERE advisory_id = ?",
+                (row["advisory_id"],),
+            )
+            return (
+                f"Tracking live SL/Trail/Target alerts for {row['underlying']} "
+                f"({row['action']}) [#{row['advisory_id']}]"
+            )
+
+    def get_open_tracked(self, trading_date: date | None = None) -> list[TrackedAdvisory]:
+        with self._connect() as conn:
+            if trading_date is not None:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM tracked_advisories
+                    WHERE status = 'OPEN' AND user_took = 1
+                      AND (trading_date = ? OR product = 'NRML')
+                    ORDER BY advisory_id ASC
+                    """,
+                    (trading_date.isoformat(),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM tracked_advisories
+                    WHERE status = 'OPEN' AND user_took = 1
+                    ORDER BY advisory_id ASC
+                    """
+                ).fetchall()
+        return [self._row_to_model(r) for r in rows]
+
+    @staticmethod
+    def _row_to_model(r: sqlite3.Row) -> TrackedAdvisory:
+        return TrackedAdvisory(
+            advisory_id=int(r["advisory_id"]),
+            trading_date=date.fromisoformat(r["trading_date"]),
+            created_at=datetime.fromisoformat(r["created_at"]),
+            underlying=str(r["underlying"]),
+            regime=str(r["regime"]),
+            action=str(r["action"]),
+            direction=str(r["direction"]),
+            verdict_label=str(r["verdict_label"]),
+            entry_spot=float(r["entry_spot"]),
+            invalidation_low=r["invalidation_low"],
+            invalidation_high=r["invalidation_high"],
+            target_price=r["target_price"],
+            approved_lots=int(r["approved_lots"]),
+            position_size_scale=float(r["position_size_scale"]),
+            user_took=bool(r["user_took"]),
+            trail_alert_sent=bool(r["trail_alert_sent"]),
+            status=str(r["status"]),
+            outcome=str(r["outcome"]),
+            estimated_r=float(r["estimated_r"]),
+            exit_spot=r["exit_spot"],
+            exit_reason=str(r["exit_reason"]),
+            product=str(r["product"] or "MIS"),
+            strategy=str(r["strategy"] or ""),
+            expiry=date.fromisoformat(r["expiry"]) if r["expiry"] else None,
+        )
+
+    @staticmethod
+    def _compute_r_multiple(adv: TrackedAdvisory, exit_spot: float) -> float:
+        entry = adv.entry_spot
+        if entry <= 0:
+            return 0.0
+        if adv.direction == "BULLISH":
+            risk = (entry - adv.invalidation_low) if adv.invalidation_low else entry * 0.005
+            if risk <= 0:
+                risk = entry * 0.005
+            return round((exit_spot - entry) / risk, 2)
+        if adv.direction == "BEARISH":
+            risk = (adv.invalidation_high - entry) if adv.invalidation_high else entry * 0.005
+            if risk <= 0:
+                risk = entry * 0.005
+            return round((entry - exit_spot) / risk, 2)
+        # NEUTRAL (e.g., iron fly / strangle): positive if inside invalidation bounds
+        low = adv.invalidation_low or (entry * 0.99)
+        high = adv.invalidation_high or (entry * 1.01)
+        if low <= exit_spot <= high:
+            return 1.0
+        return -1.0
+
+    def evaluate_live_alerts(
+        self,
+        spot_by_symbol: dict[str, float],
+        now_ist: datetime,
+        squareoff_ist: str = "15:10",
+    ) -> list[AdvisoryAlert]:
+        """Check all open tracked advisories for SL, 60% Trail, Target, or EOD squareoff."""
+        sq_h, sq_m = (int(x) for x in squareoff_ist.split(":"))
+        now_t = now_ist.timetz().replace(tzinfo=None)
+        is_squareoff = now_t >= time(sq_h, sq_m)
+
+        alerts: list[AdvisoryAlert] = []
+        open_items = self.get_open_tracked(trading_date=now_ist.date())
+        for adv in open_items:
+            spot = spot_by_symbol.get(adv.underlying)
+            if spot is None or spot <= 0:
+                continue
+            positional = adv.product == "NRML"
+            # positional book: flatten at the open on expiry day (backtest: keeping the last
+            # overnight's theta beat exiting the session before; avoids expiry-day gamma)
+            swing_time_exit = (
+                positional and adv.expiry is not None and now_ist.date() >= adv.expiry
+            )
+
+            hit_sl = False
+            hit_target = False
+            hit_trail = False
+
+            if adv.direction == "BULLISH":
+                if adv.invalidation_low is not None and spot <= adv.invalidation_low:
+                    hit_sl = True
+                elif adv.target_price is not None and spot >= adv.target_price:
+                    hit_target = True
+                elif (
+                    not adv.trail_alert_sent
+                    and adv.target_price is not None
+                    and adv.target_price > adv.entry_spot
+                    and (spot - adv.entry_spot) / (adv.target_price - adv.entry_spot) >= 0.60
+                ):
+                    hit_trail = True
+            elif adv.direction == "BEARISH":
+                if adv.invalidation_high is not None and spot >= adv.invalidation_high:
+                    hit_sl = True
+                elif adv.target_price is not None and spot <= adv.target_price:
+                    hit_target = True
+                elif (
+                    not adv.trail_alert_sent
+                    and adv.target_price is not None
+                    and adv.entry_spot > adv.target_price
+                    and (adv.entry_spot - spot) / (adv.entry_spot - adv.target_price) >= 0.60
+                ):
+                    hit_trail = True
+            else:
+                if (adv.invalidation_low is not None and spot <= adv.invalidation_low) or (
+                    adv.invalidation_high is not None and spot >= adv.invalidation_high
+                ):
+                    hit_sl = True
+
+            if hit_sl:
+                est_r = self._compute_r_multiple(adv, spot)
+                if adv.trail_alert_sent:
+                    # 50% booked around +0.6R on trail alert, remainder exited at trailed stop
+                    blended_r = round(0.5 * max(0.5, abs(est_r)) + 0.5 * est_r, 2)
+                    if est_r >= -0.15:
+                        blended_r = round(max(0.25, 0.5 * 0.6 + 0.5 * est_r), 2)
+                    outcome = "WIN" if blended_r > 0.1 else ("LOSS" if blended_r < -0.1 else "FLAT")
+                    self._close_advisory(
+                        adv.advisory_id, outcome, blended_r, spot, "TRAIL_STOP_HIT"
+                    )
+                    alerts.append(
+                        AdvisoryAlert(
+                            advisory_id=adv.advisory_id,
+                            underlying=adv.underlying,
+                            title=f"TRAIL STOP HIT (BREAKEVEN): {adv.underlying}",
+                            body=(
+                                f"Spot `{spot:.2f}` hit trailed breakeven stop on `{adv.action}` "
+                                f"({adv.direction}). Close remaining 50%. "
+                                f"Est blended: `{blended_r:+.2f}R`."
+                            ),
+                            urgent=True,
+                        )
+                    )
+                else:
+                    self._close_advisory(adv.advisory_id, "LOSS", est_r, spot, "SL_HIT")
+                    alerts.append(
+                        AdvisoryAlert(
+                            advisory_id=adv.advisory_id,
+                            underlying=adv.underlying,
+                            title=f"EXIT ALERT: {adv.underlying} SL HIT",
+                            body=(
+                                f"Spot `{spot:.2f}` breached invalidation on `{adv.action}` "
+                                f"({adv.direction}). Close position now. Est: `{est_r:+.2f}R`."
+                            ),
+                            urgent=True,
+                        )
+                    )
+            elif hit_target:
+                est_r = self._compute_r_multiple(adv, spot)
+                self._close_advisory(adv.advisory_id, "WIN", est_r, spot, "TARGET_HIT")
+                alerts.append(
+                    AdvisoryAlert(
+                        advisory_id=adv.advisory_id,
+                        underlying=adv.underlying,
+                        title=f"TARGET HIT: {adv.underlying} — BOOK PROFITS",
+                        body=(
+                            f"Spot `{spot:.2f}` reached target `{adv.target_price:.2f}` on "
+                            f"`{adv.action}`. Book profits now. Est: `{est_r:+.2f}R`."
+                        ),
+                        urgent=False,
+                    )
+                )
+            elif hit_trail:
+                self._mark_trail_sent_and_breakeven(adv)
+                alerts.append(
+                    AdvisoryAlert(
+                        advisory_id=adv.advisory_id,
+                        underlying=adv.underlying,
+                        title=f"TRAIL ALERT: {adv.underlying} 60% TO TARGET",
+                        body=(
+                            f"Spot `{spot:.2f}` is 60%+ toward target `{adv.target_price:.2f}`. "
+                            f"Book 50% now — tracked SL moved to breakeven `{adv.entry_spot:.2f}`."
+                        ),
+                        urgent=False,
+                    )
+                )
+            elif swing_time_exit:
+                est_r = self._compute_r_multiple(adv, spot)
+                outcome = "WIN" if est_r > 0.1 else ("LOSS" if est_r < -0.1 else "FLAT")
+                self._close_advisory(adv.advisory_id, outcome, est_r, spot, "SWING_TIME_EXIT")
+                alerts.append(
+                    AdvisoryAlert(
+                        advisory_id=adv.advisory_id,
+                        underlying=adv.underlying,
+                        title=f"POSITIONAL TIME EXIT: {adv.underlying}",
+                        body=(
+                            f"Expiry day `{adv.expiry}`. Close the positional "
+                            f"`{adv.action}` now. Spot `{spot:.2f}` | Est: `{est_r:+.2f}R`."
+                        ),
+                        urgent=True,
+                    )
+                )
+            elif is_squareoff and not positional:
+                est_r = self._compute_r_multiple(adv, spot)
+                outcome = "WIN" if est_r > 0.1 else ("LOSS" if est_r < -0.1 else "FLAT")
+                self._close_advisory(adv.advisory_id, outcome, est_r, spot, "EOD_SQUAREOFF")
+                alerts.append(
+                    AdvisoryAlert(
+                        advisory_id=adv.advisory_id,
+                        underlying=adv.underlying,
+                        title=f"EOD SQUAREOFF: {adv.underlying}",
+                        body=(
+                            f"Intraday squareoff time `{squareoff_ist} IST` reached. "
+                            f"Spot `{spot:.2f}` | Est: `{est_r:+.2f}R`."
+                        ),
+                        urgent=True,
+                    )
+                )
+
+        return alerts
+
+    def _mark_trail_sent_and_breakeven(self, adv: TrackedAdvisory) -> None:
+        new_low = adv.invalidation_low
+        new_high = adv.invalidation_high
+        if adv.direction == "BULLISH" and adv.entry_spot > 0:
+            new_low = max(new_low or adv.entry_spot, adv.entry_spot)
+        elif adv.direction == "BEARISH" and adv.entry_spot > 0:
+            new_high = min(new_high or adv.entry_spot, adv.entry_spot)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE tracked_advisories
+                SET trail_alert_sent = 1, invalidation_low = ?, invalidation_high = ?
+                WHERE advisory_id = ?
+                """,
+                (new_low, new_high, adv.advisory_id),
+            )
+
+    def _close_advisory(
+        self,
+        advisory_id: int,
+        outcome: str,
+        estimated_r: float,
+        exit_spot: float,
+        exit_reason: str,
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE tracked_advisories
+                SET status = 'CLOSED', outcome = ?, estimated_r = ?,
+                    exit_spot = ?, exit_reason = ?
+                WHERE advisory_id = ?
+                """,
+                (outcome, estimated_r, exit_spot, exit_reason, advisory_id),
+            )
+
+    def get_recent_scorecard(
+        self,
+        as_of_date: date,
+        lookback_days: int = 10,
+    ) -> dict[str, Any]:
+        """Build a compact rolling performance scorecard to calibrate AI #1 and AI #2."""
+        since = (as_of_date - timedelta(days=lookback_days)).isoformat()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM tracked_advisories
+                WHERE status = 'CLOSED'
+                  AND verdict_label = 'TAKE_TRADE'
+                  AND outcome != ''
+                  AND trading_date >= ?
+                ORDER BY advisory_id DESC
+                LIMIT 50
+                """,
+                (since,),
+            ).fetchall()
+
+        if not rows:
+            return {}
+
+        wins = sum(1 for r in rows if r["outcome"] == "WIN")
+        losses = sum(1 for r in rows if r["outcome"] == "LOSS")
+        total = len(rows)
+        avg_r = round(sum(float(r["estimated_r"]) for r in rows) / total, 2)
+
+        by_action: dict[str, dict[str, Any]] = {}
+        by_regime: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            act = str(r["action"])
+            reg = str(r["regime"])
+            for bucket, key in ((by_action, act), (by_regime, reg)):
+                stat = bucket.setdefault(key, {"trades": 0, "wins": 0, "sum_r": 0.0})
+                stat["trades"] += 1
+                if r["outcome"] == "WIN":
+                    stat["wins"] += 1
+                stat["sum_r"] += float(r["estimated_r"])
+
+        def _summarize(bucket: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+            return {
+                k: {
+                    "trades": v["trades"],
+                    "win_rate_pct": round((v["wins"] / v["trades"]) * 100.0, 1),
+                    "avg_r": round(v["sum_r"] / v["trades"], 2),
+                }
+                for k, v in bucket.items()
+            }
+
+        return {
+            "lookback_days": lookback_days,
+            "total_scored_trades": total,
+            "wins": wins,
+            "losses": losses,
+            "win_rate_pct": round((wins / total) * 100.0, 1),
+            "avg_r": avg_r,
+            "by_action": _summarize(by_action),
+            "by_regime": _summarize(by_regime),
+            "recent_5": [
+                {
+                    "date": r["trading_date"],
+                    "symbol": r["underlying"],
+                    "action": r["action"],
+                    "outcome": r["outcome"],
+                    "est_r": r["estimated_r"],
+                }
+                for r in rows[:5]
+            ],
+        }

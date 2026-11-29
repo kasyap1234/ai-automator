@@ -1,0 +1,83 @@
+"""Feed health watchdog and 08:55 IST pre-market login/margin readiness check."""
+
+from __future__ import annotations
+
+from datetime import date, datetime, time
+from typing import Literal
+
+from pydantic import BaseModel
+
+from ai_automator.config import RuntimeConfig
+
+
+def _parse_hhmm(value: str) -> time:
+    hh, mm = value.strip().split(":")
+    return time(hour=int(hh), minute=int(mm))
+
+
+class WatchdogEvent(BaseModel):
+    kind: Literal["PREMARKET_CHECK", "FEED_DISCONNECTED", "FEED_RECOVERED"]
+    timestamp: datetime
+    message: str
+
+
+class FeedWatchdog:
+    """Monitors morning readiness ping and broker/feed outages (>30s)."""
+
+    def __init__(self, config: RuntimeConfig) -> None:
+        self.config = config
+        self._premarket_time = _parse_hhmm(config.premarket_ping_ist)
+        self._last_premarket_date: date | None = None
+        self._first_failure_at: datetime | None = None
+        self._disconnect_alerted: bool = False
+
+    def evaluate(self, now_ist: datetime, feed_ok: bool) -> list[WatchdogEvent]:
+        events: list[WatchdogEvent] = []
+        now_t = now_ist.timetz().replace(tzinfo=None)
+        today = now_ist.date()
+
+        # 1. Daily 08:55 IST pre-market check (fires once per trading day)
+        if now_t >= self._premarket_time and self._last_premarket_date != today:
+            self._last_premarket_date = today
+            status_txt = "OK" if feed_ok else "FAILED (check Kite/OpenAlgo login)"
+            events.append(
+                WatchdogEvent(
+                    kind="PREMARKET_CHECK",
+                    timestamp=now_ist,
+                    message=f"08:55 Pre-market OpenAlgo/margin check: {status_txt}",
+                )
+            )
+
+        # 2. Outage duration tracking (>30s threshold) & recovery
+        if not feed_ok:
+            if self._first_failure_at is None:
+                self._first_failure_at = now_ist
+            elapsed = (now_ist - self._first_failure_at).total_seconds()
+            if (
+                not self._disconnect_alerted
+                and elapsed >= self.config.feed_disconnect_alert_seconds
+            ):
+                self._disconnect_alerted = True
+                events.append(
+                    WatchdogEvent(
+                        kind="FEED_DISCONNECTED",
+                        timestamp=now_ist,
+                        message=(
+                            f"OpenAlgo/broker feed unreachable for {elapsed:.0f}s "
+                            f"(>= {self.config.feed_disconnect_alert_seconds}s)"
+                        ),
+                    )
+                )
+        else:
+            if self._disconnect_alerted:
+                events.append(
+                    WatchdogEvent(
+                        kind="FEED_RECOVERED",
+                        timestamp=now_ist,
+                        message="OpenAlgo/broker feed connectivity recovered",
+                    )
+                )
+            self._first_failure_at = None
+            self._disconnect_alerted = False
+
+        return events

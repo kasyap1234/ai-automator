@@ -1,0 +1,651 @@
+"""Deterministic multi-regime intraday options playbook + coded Devil's-Advocate checklist.
+
+Strategies (each fires only in the regime it is built for, so the book is not one bet):
+- ``TREND_ORB``      morning opening-range break continuation  -> wide debit spread
+- ``TREND_PULLBACK`` trend-day pullback to EMA21(15m) resuming  -> wide debit spread
+- ``RANGE_FADE``     stretched move back to session TWAP on a range day -> narrow debit spread
+- ``RANGE_CONDOR``   sell premium outside the session range + OI walls on quiet days
+                     -> iron condor (defined risk), managed on premium
+
+The checklist replaces the LLM critic's four VETO conditions with exact rules:
+ C1 imminent HIGH-severity event, C2 directional trade fighting BOTH 1d and 1h trend,
+ C3 OI wall leaving < 1R of room to target, C4 same setup already stopped out today.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import Literal
+
+from ai_automator.execution_models import PositionDirection
+from ai_automator.strategies.features import MarketContext
+
+Structure = Literal["debit_spread", "credit_spread", "iron_condor", "buy_option"]
+
+BULL = PositionDirection.BULLISH
+BEAR = PositionDirection.BEARISH
+NEUTRAL = PositionDirection.NEUTRAL
+
+
+@dataclass(frozen=True)
+class TradeIntent:
+    strategy: str
+    underlying: str
+    direction: PositionDirection
+    structure: Structure
+    spot: float
+    atr: float
+    stop_low: float | None = None  # underlying invalidation (bullish / condor put side)
+    stop_high: float | None = None  # underlying invalidation (bearish / condor call side)
+    target: float | None = None  # underlying target for directional structures
+    width_steps: int = 8  # debit: short leg distance; credit/condor: wing width
+    short_call: float | None = None  # credit/condor short strikes
+    short_put: float | None = None
+    premium_target_pct: float | None = None  # close when this fraction of credit is captured
+    premium_stop_mult: float | None = None  # close when loss >= mult x credit
+    size_scale: float = 1.0
+    reason: str = ""
+    holding: Literal["intraday", "swing"] = "intraday"
+    exit_days_before_expiry: int = 1  # swing: flatten at ~15:00 this many days before expiry
+    stop_on_close_only: bool = False  # swing trend: judge the stop on the last bar of the day
+    max_hold_days: int = 5
+
+
+@dataclass(frozen=True)
+class PlaybookParams:
+    # RANGE_CONDOR (intraday) is off by default: too little intraday theta; it lost on trend
+    # days in backtests. Overnight premium selling (SWING_CREDIT) is the robust version.
+    enabled: tuple[str, ...] = (
+        "TREND_ORB",
+        "TREND_PULLBACK",
+        "RANGE_FADE",
+        "SWING_CREDIT",
+        "SWING_TREND",
+    )
+    target_r: float = 2.0
+    min_stop_atr: float = 1.0
+    trend_width_steps: int = 8
+    # regime split on recent realised range vs 20d baseline and today's behaviour
+    trend_vol_ratio_min: float = 0.9
+    range_vol_ratio_max: float = 1.1
+    # implied-vol regime router: breakouts fail in low-IV tapes, fades/condors fail in high-IV
+    trend_min_iv: float | None = 13.0  # intraday breakouts lost when ATM IV < ~13
+    range_max_iv: float | None = None
+    # TREND_ORB
+    orb_last_entry_min: int = 75  # minutes after 09:15 (10:30); later ORB entries were flat
+    orb_break_atr: float = 0.15
+    # TREND_PULLBACK
+    pb_first_entry_min: int = 120  # 11:15
+    pb_last_entry_min: int = 285  # 14:00
+    pb_min_trendiness: float = 0.55
+    pb_min_move_atr: float = 1.5
+    # RANGE_FADE
+    fade_first_entry_min: int = 45  # 10:00
+    fade_last_entry_min: int = 285
+    fade_stretch_atr: float = 1.3
+    fade_rsi_hi: float = 68.0
+    fade_rsi_lo: float = 32.0
+    fade_max_trendiness: float = 0.5
+    fade_width_steps: int = 4
+    # RANGE_CONDOR
+    condor_first_entry_min: int = 75  # 10:30
+    condor_last_entry_min: int = 165  # 12:00
+    condor_max_trendiness: float = 0.45
+    condor_max_range_atr: float = 3.5  # today's range so far, in ATR15
+    condor_buffer_atr: float = 1.0  # shorts this far outside the session extreme
+    condor_wing_steps: int = 4
+    condor_max_dte: int = 3
+    condor_take_pct: float = 0.5
+    condor_stop_mult: float = 1.5
+    # SWING_CREDIT (positional premium selling, overnight theta)
+    sc_entry_min: int = 330  # 14:45 after 09:15
+    sc_min_dte: int = 1
+    sc_max_dte: int = 7
+    sc_em_mult: float = 0.8  # shorts at this many expected moves to expiry from spot
+    sc_wing_steps: int = 4
+    sc_take_pct: float = 0.5
+    sc_stop_mult: float = 2.5
+    sc_exit_days_before_expiry: int = 0  # 0 = flatten at the open on expiry day
+    sc_min_iv: float | None = None
+    # SWING_TREND (daily breakout debit spread)
+    st_entry_min: int = 330
+    st_min_dte: int = 3
+    st_stop_datr: float = 1.0
+    st_target_r: float = 2.0
+    st_width_steps: int = 8
+    st_max_hold_days: int = 5
+    st_min_iv: float | None = None  # positional breakouts worked across IV regimes
+    st_stop_close_only: bool = True
+    # GAP_FADE (intraday): failed opening gap back toward previous close
+    gf_min_gap_pct_index: float = 0.5
+    gf_min_gap_pct_stock: float = 1.0
+    gf_first_entry_min: int = 15  # 09:30
+    gf_last_entry_min: int = 60  # 10:15
+    gf_width_steps: int = 6
+    # SWING_REVERSION (positional): dip/rally to a 5-session extreme inside a daily trend
+    sr_entry_min: int = 330
+    sr_min_dte: int = 2
+    sr_max_dte: int = 10
+    sr_em_mult: float = 0.6
+    sr_wing_steps: int = 4
+    sr_take_pct: float = 0.5
+    sr_stop_mult: float = 2.0
+    # RS_MOMENTUM (stocks, intraday): relative strength vs NIFTY with own breakout
+    rs_min_pct: float = 1.0
+    rs_first_entry_min: int = 45  # 10:00
+    rs_last_entry_min: int = 225  # 13:00
+    # checklist
+    event_block_minutes: int = 60
+    wall_room_r: float = 1.0
+    checklist: bool = True
+
+
+@dataclass
+class DayMemory:
+    """Per-day facts the checklist needs (C4) and one-shot strategy bookkeeping."""
+
+    stopped: set[tuple[str, str, str]] = field(default_factory=set)  # (sym, strategy, dir)
+    fired: dict[tuple[str, str], int] = field(default_factory=dict)  # (sym, strategy) -> n
+
+
+@dataclass(frozen=True)
+class EventWindow:
+    when: datetime
+    scope: str  # "MACRO" or a symbol
+    severity: str
+
+
+def _iv_ok_for_trend(ctx: MarketContext, p: PlaybookParams) -> bool:
+    # The IV router was calibrated on index ATM IV; single-stock IV lives on a different scale.
+    if not ctx.is_index:
+        return True
+    return p.trend_min_iv is None or ctx.atm_iv is None or ctx.atm_iv >= p.trend_min_iv
+
+
+def _iv_ok_for_range(ctx: MarketContext, p: PlaybookParams) -> bool:
+    return p.range_max_iv is None or ctx.atm_iv is None or ctx.atm_iv <= p.range_max_iv
+
+
+def _directional_levels(
+    ctx: MarketContext, direction: PositionDirection, structural_stop: float, p: PlaybookParams
+) -> tuple[float, float]:
+    floor = p.min_stop_atr * ctx.atr15
+    if direction == BULL:
+        stop = min(structural_stop, ctx.spot - floor)
+        return stop, ctx.spot + p.target_r * (ctx.spot - stop)
+    stop = max(structural_stop, ctx.spot + floor)
+    return stop, ctx.spot - p.target_r * (stop - ctx.spot)
+
+
+def _trend_orb(ctx: MarketContext, p: PlaybookParams) -> TradeIntent | None:
+    if ctx.orb_high is None or ctx.minutes_since_open > p.orb_last_entry_min:
+        return None
+    if ctx.minutes_since_open < 15 or ctx.vol_ratio < p.trend_vol_ratio_min:
+        return None
+    if not _iv_ok_for_trend(ctx, p):
+        return None
+    brk = p.orb_break_atr * ctx.atr15
+    up = (
+        ctx.spot > ctx.orb_high + brk
+        and ctx.ema9_15 > ctx.ema21_15
+        and ctx.spot > ctx.twap
+        and ctx.h1_trend >= 0
+    )
+    dn = (
+        ctx.spot < ctx.orb_low - brk
+        and ctx.ema9_15 < ctx.ema21_15
+        and ctx.spot < ctx.twap
+        and ctx.h1_trend <= 0
+    )
+    if not (up or dn):
+        return None
+    direction = BULL if up else BEAR
+    mid = (ctx.orb_high + ctx.orb_low) / 2.0
+    stop, target = _directional_levels(ctx, direction, mid, p)
+    return TradeIntent(
+        strategy="TREND_ORB",
+        underlying=ctx.symbol,
+        direction=direction,
+        structure="debit_spread",
+        spot=ctx.spot,
+        atr=ctx.atr15,
+        stop_low=stop if direction == BULL else None,
+        stop_high=stop if direction == BEAR else None,
+        target=target,
+        width_steps=p.trend_width_steps,
+        reason=f"ORB {'up' if up else 'down'}-break, EMA9/21 + TWAP aligned, h1={ctx.h1_trend}",
+    )
+
+
+def _trend_pullback(ctx: MarketContext, p: PlaybookParams) -> TradeIntent | None:
+    m = ctx.minutes_since_open
+    if not (p.pb_first_entry_min <= m <= p.pb_last_entry_min):
+        return None
+    if not _iv_ok_for_trend(ctx, p):
+        return None
+    move = ctx.spot - ctx.day_open
+    if ctx.trendiness < p.pb_min_trendiness or abs(move) < p.pb_min_move_atr * ctx.atr15:
+        return None
+    near_ema = abs(ctx.spot - ctx.ema21_15) <= 0.6 * ctx.atr15
+    if move > 0:
+        ok = (
+            near_ema
+            and ctx.ema9_15 > ctx.ema21_15
+            and ctx.last5_close > ctx.last5_open
+            and ctx.h1_trend >= 0
+        )
+        if not ok:
+            return None
+        stop, target = _directional_levels(ctx, BULL, ctx.ema21_15 - 0.5 * ctx.atr15, p)
+        direction = BULL
+    else:
+        ok = (
+            near_ema
+            and ctx.ema9_15 < ctx.ema21_15
+            and ctx.last5_close < ctx.last5_open
+            and ctx.h1_trend <= 0
+        )
+        if not ok:
+            return None
+        stop, target = _directional_levels(ctx, BEAR, ctx.ema21_15 + 0.5 * ctx.atr15, p)
+        direction = BEAR
+    return TradeIntent(
+        strategy="TREND_PULLBACK",
+        underlying=ctx.symbol,
+        direction=direction,
+        structure="debit_spread",
+        spot=ctx.spot,
+        atr=ctx.atr15,
+        stop_low=stop if direction == BULL else None,
+        stop_high=stop if direction == BEAR else None,
+        target=target,
+        width_steps=p.trend_width_steps,
+        reason=f"Trend day (trendiness {ctx.trendiness:.2f}) pullback to EMA21 resuming",
+    )
+
+
+def _range_fade(ctx: MarketContext, p: PlaybookParams) -> TradeIntent | None:
+    m = ctx.minutes_since_open
+    if not (p.fade_first_entry_min <= m <= p.fade_last_entry_min):
+        return None
+    if ctx.vol_ratio > p.range_vol_ratio_max or ctx.trendiness > p.fade_max_trendiness:
+        return None
+    if not _iv_ok_for_range(ctx, p):
+        return None
+    stretch = (ctx.spot - ctx.twap) / ctx.atr15 if ctx.atr15 > 0 else 0.0
+    if (
+        stretch >= p.fade_stretch_atr
+        and ctx.rsi5 >= p.fade_rsi_hi
+        and ctx.last5_close < ctx.last5_open
+    ):
+        direction = BEAR
+        structural = ctx.sess_high + 0.3 * ctx.atr15
+    elif (
+        stretch <= -p.fade_stretch_atr
+        and ctx.rsi5 <= p.fade_rsi_lo
+        and ctx.last5_close > ctx.last5_open
+    ):
+        direction = BULL
+        structural = ctx.sess_low - 0.3 * ctx.atr15
+    else:
+        return None
+    floor = p.min_stop_atr * ctx.atr15
+    if direction == BULL:
+        stop = min(structural, ctx.spot - floor)
+    else:
+        stop = max(structural, ctx.spot + floor)
+    return TradeIntent(
+        strategy="RANGE_FADE",
+        underlying=ctx.symbol,
+        direction=direction,
+        structure="debit_spread",
+        spot=ctx.spot,
+        atr=ctx.atr15,
+        stop_low=stop if direction == BULL else None,
+        stop_high=stop if direction == BEAR else None,
+        target=ctx.twap,  # mean reversion target, not 2R
+        width_steps=p.fade_width_steps,
+        reason=f"Range day stretch {stretch:+.1f} ATR from TWAP, RSI5 {ctx.rsi5:.0f}, reversal bar",
+    )
+
+
+def _range_condor(ctx: MarketContext, p: PlaybookParams) -> TradeIntent | None:
+    m = ctx.minutes_since_open
+    if not (p.condor_first_entry_min <= m <= p.condor_last_entry_min):
+        return None
+    if ctx.dte is None or ctx.dte > p.condor_max_dte:
+        return None
+    if ctx.vol_ratio > p.range_vol_ratio_max or ctx.trendiness > p.condor_max_trendiness:
+        return None
+    if not _iv_ok_for_range(ctx, p):
+        return None
+    if ctx.atr15 <= 0 or ctx.day_range > p.condor_max_range_atr * ctx.atr15:
+        return None
+    step = ctx.strike_step
+    buf = p.condor_buffer_atr * ctx.atr15
+    call_k = ctx.sess_high + buf
+    put_k = ctx.sess_low - buf
+    if ctx.call_wall is not None and ctx.call_wall > ctx.spot:
+        call_k = max(call_k, ctx.call_wall)
+    if ctx.put_wall is not None and ctx.put_wall < ctx.spot:
+        put_k = min(put_k, ctx.put_wall)
+    import math
+
+    call_k = math.ceil(call_k / step) * step
+    put_k = math.floor(put_k / step) * step
+    return TradeIntent(
+        strategy="RANGE_CONDOR",
+        underlying=ctx.symbol,
+        direction=NEUTRAL,
+        structure="iron_condor",
+        spot=ctx.spot,
+        atr=ctx.atr15,
+        stop_low=put_k,
+        stop_high=call_k,
+        width_steps=p.condor_wing_steps,
+        short_call=call_k,
+        short_put=put_k,
+        premium_target_pct=p.condor_take_pct,
+        premium_stop_mult=p.condor_stop_mult,
+        reason=(
+            f"Quiet range day (trendiness {ctx.trendiness:.2f}, vol ratio {ctx.vol_ratio:.2f}); "
+            f"shorts {put_k:.0f}/{call_k:.0f} outside range + OI walls, DTE {ctx.dte}"
+        ),
+    )
+
+
+def _swing_credit(ctx: MarketContext, p: PlaybookParams) -> TradeIntent | None:
+    """Sell defined-risk premium near the close and hold for overnight theta.
+
+    Regime-aware side selection: daily uptrend -> bull put spread, downtrend -> bear call
+    spread, no daily trend -> iron condor. Shorts sit outside the IV-implied move to expiry.
+    """
+    import math
+
+    if ctx.minutes_since_open < p.sc_entry_min or ctx.dte is None or ctx.atm_iv is None:
+        return None
+    if not (p.sc_min_dte <= ctx.dte <= p.sc_max_dte):
+        return None
+    if p.sc_min_iv is not None and ctx.atm_iv < p.sc_min_iv:
+        return None
+    em = ctx.spot * ctx.atm_iv / 100.0 * math.sqrt(ctx.dte / 365.0)
+    step = ctx.strike_step
+    call_k = math.ceil((ctx.spot + p.sc_em_mult * em) / step) * step
+    put_k = math.floor((ctx.spot - p.sc_em_mult * em) / step) * step
+    trend = ctx.d_trend if ctx.d_trend != 0 else ctx.h1_trend * 0
+    short_call = call_k if trend <= 0 else None
+    short_put = put_k if trend >= 0 else None
+    direction = BULL if trend > 0 else (BEAR if trend < 0 else NEUTRAL)
+    structure = "iron_condor" if trend == 0 else "credit_spread"
+    return TradeIntent(
+        strategy="SWING_CREDIT",
+        underlying=ctx.symbol,
+        direction=direction,
+        structure=structure,
+        spot=ctx.spot,
+        atr=ctx.atr15,
+        stop_low=short_put,
+        stop_high=short_call,
+        width_steps=p.sc_wing_steps,
+        short_call=short_call,
+        short_put=short_put,
+        premium_target_pct=p.sc_take_pct,
+        premium_stop_mult=p.sc_stop_mult,
+        holding="swing",
+        exit_days_before_expiry=p.sc_exit_days_before_expiry,
+        max_hold_days=10,
+        reason=(
+            f"Positional {structure} (d_trend {ctx.d_trend:+d}), IV {ctx.atm_iv:.1f}, DTE "
+            f"{ctx.dte}, shorts outside {p.sc_em_mult:.1f}x expected move {em:.0f}"
+        ),
+    )
+
+
+def _swing_trend(ctx: MarketContext, p: PlaybookParams) -> TradeIntent | None:
+    """Daily breakout of the prior 20-session range, held a few days as a debit spread."""
+    if ctx.minutes_since_open < p.st_entry_min or ctx.dte is None or ctx.dte < p.st_min_dte:
+        return None
+    if ctx.d_high20 is None or ctx.d_low20 is None or ctx.d_atr <= 0:
+        return None
+    if p.st_min_iv is not None and ctx.atm_iv is not None and ctx.atm_iv < p.st_min_iv:
+        return None
+    if ctx.spot > ctx.d_high20 and ctx.d_trend >= 0 and ctx.h1_trend > 0:
+        direction = BULL
+        stop = ctx.spot - p.st_stop_datr * ctx.d_atr
+        target = ctx.spot + p.st_target_r * (ctx.spot - stop)
+    elif ctx.spot < ctx.d_low20 and ctx.d_trend <= 0 and ctx.h1_trend < 0:
+        direction = BEAR
+        stop = ctx.spot + p.st_stop_datr * ctx.d_atr
+        target = ctx.spot - p.st_target_r * (stop - ctx.spot)
+    else:
+        return None
+    return TradeIntent(
+        strategy="SWING_TREND",
+        underlying=ctx.symbol,
+        direction=direction,
+        structure="debit_spread",
+        spot=ctx.spot,
+        atr=ctx.d_atr,
+        stop_low=stop if direction == BULL else None,
+        stop_high=stop if direction == BEAR else None,
+        target=target,
+        width_steps=p.st_width_steps,
+        holding="swing",
+        exit_days_before_expiry=1,
+        stop_on_close_only=True,
+        max_hold_days=p.st_max_hold_days,
+        reason=f"Daily 20-session {'high' if direction == BULL else 'low'} breakout, d_ATR "
+        f"{ctx.d_atr:.0f}",
+    )
+
+
+def _gap_fade(ctx: MarketContext, p: PlaybookParams) -> TradeIntent | None:
+    """Opening gap that fails inside the first hour: fade back toward the previous close."""
+    m = ctx.minutes_since_open
+    if not (p.gf_first_entry_min <= m <= p.gf_last_entry_min) or ctx.prev_close is None:
+        return None
+    min_gap = p.gf_min_gap_pct_index if ctx.is_index else p.gf_min_gap_pct_stock
+    if abs(ctx.gap_pct) < min_gap or ctx.atr15 <= 0:
+        return None
+    floor = p.min_stop_atr * ctx.atr15
+    if ctx.gap_pct > 0 and ctx.spot < ctx.day_open and ctx.spot < ctx.twap:
+        direction = BEAR
+        stop = max(ctx.sess_high + 0.2 * ctx.atr15, ctx.spot + floor)
+        target = max(ctx.prev_close, ctx.spot - p.target_r * (stop - ctx.spot))
+        if target >= ctx.spot:
+            return None
+    elif ctx.gap_pct < 0 and ctx.spot > ctx.day_open and ctx.spot > ctx.twap:
+        direction = BULL
+        stop = min(ctx.sess_low - 0.2 * ctx.atr15, ctx.spot - floor)
+        target = min(ctx.prev_close, ctx.spot + p.target_r * (ctx.spot - stop))
+        if target <= ctx.spot:
+            return None
+    else:
+        return None
+    return TradeIntent(
+        strategy="GAP_FADE",
+        underlying=ctx.symbol,
+        direction=direction,
+        structure="debit_spread",
+        spot=ctx.spot,
+        atr=ctx.atr15,
+        stop_low=stop if direction == BULL else None,
+        stop_high=stop if direction == BEAR else None,
+        target=target,
+        width_steps=p.gf_width_steps,
+        reason=f"Gap {ctx.gap_pct:+.2f}% failing back through the open and TWAP",
+    )
+
+
+def _swing_reversion(ctx: MarketContext, p: PlaybookParams) -> TradeIntent | None:
+    """Buy-the-dip / sell-the-rip inside a daily trend, expressed as a credit spread."""
+    import math
+
+    if ctx.minutes_since_open < p.sr_entry_min or ctx.dte is None or ctx.atm_iv is None:
+        return None
+    if not (p.sr_min_dte <= ctx.dte <= p.sr_max_dte):
+        return None
+    if ctx.d_low5 is None or ctx.d_high5 is None:
+        return None
+    em = ctx.spot * ctx.atm_iv / 100.0 * math.sqrt(ctx.dte / 365.0)
+    step = ctx.strike_step
+    if ctx.d_trend > 0 and ctx.spot <= ctx.d_low5:
+        direction, short_put, short_call = (
+            BULL,
+            (math.floor((ctx.spot - p.sr_em_mult * em) / step) * step),
+            None,
+        )
+    elif ctx.d_trend < 0 and ctx.spot >= ctx.d_high5:
+        direction, short_put, short_call = (
+            BEAR,
+            None,
+            (math.ceil((ctx.spot + p.sr_em_mult * em) / step) * step),
+        )
+    else:
+        return None
+    return TradeIntent(
+        strategy="SWING_REVERSION",
+        underlying=ctx.symbol,
+        direction=direction,
+        structure="credit_spread",
+        spot=ctx.spot,
+        atr=ctx.atr15,
+        stop_low=short_put,
+        stop_high=short_call,
+        width_steps=p.sr_wing_steps,
+        short_call=short_call,
+        short_put=short_put,
+        premium_target_pct=p.sr_take_pct,
+        premium_stop_mult=p.sr_stop_mult,
+        holding="swing",
+        exit_days_before_expiry=0,
+        max_hold_days=5,
+        reason=(
+            f"Daily {'up' if direction == BULL else 'down'}trend pulled back to a 5-session "
+            f"{'low' if direction == BULL else 'high'}; credit spread "
+            f"{p.sr_em_mult:.1f}x EM away, DTE {ctx.dte}"
+        ),
+    )
+
+
+def _rs_momentum(ctx: MarketContext, p: PlaybookParams) -> TradeIntent | None:
+    """Single-stock relative strength/weakness vs NIFTY confirmed by its own ORB + TWAP."""
+    if ctx.is_index or ctx.rs_vs_index is None or ctx.orb_high is None:
+        return None
+    m = ctx.minutes_since_open
+    if not (p.rs_first_entry_min <= m <= p.rs_last_entry_min):
+        return None
+    if (
+        ctx.rs_vs_index >= p.rs_min_pct
+        and ctx.spot > ctx.orb_high
+        and ctx.spot > ctx.twap
+        and ctx.ema9_15 > ctx.ema21_15
+        and ctx.h1_trend >= 0
+    ):
+        direction = BULL
+        structural = min(ctx.twap, ctx.orb_low)
+    elif (
+        ctx.rs_vs_index <= -p.rs_min_pct
+        and ctx.spot < ctx.orb_low
+        and ctx.spot < ctx.twap
+        and ctx.ema9_15 < ctx.ema21_15
+        and ctx.h1_trend <= 0
+    ):
+        direction = BEAR
+        structural = max(ctx.twap, ctx.orb_high)
+    else:
+        return None
+    stop, target = _directional_levels(ctx, direction, structural, p)
+    return TradeIntent(
+        strategy="RS_MOMENTUM",
+        underlying=ctx.symbol,
+        direction=direction,
+        structure="debit_spread",
+        spot=ctx.spot,
+        atr=ctx.atr15,
+        stop_low=stop if direction == BULL else None,
+        stop_high=stop if direction == BEAR else None,
+        target=target,
+        width_steps=p.trend_width_steps,
+        reason=f"Relative strength {ctx.rs_vs_index:+.2f}% vs NIFTY with ORB/TWAP/EMA confirmation",
+    )
+
+
+STRATEGIES = {
+    "TREND_ORB": _trend_orb,
+    "TREND_PULLBACK": _trend_pullback,
+    "RANGE_FADE": _range_fade,
+    "RANGE_CONDOR": _range_condor,
+    "SWING_CREDIT": _swing_credit,
+    "SWING_TREND": _swing_trend,
+    "GAP_FADE": _gap_fade,
+    "SWING_REVERSION": _swing_reversion,
+    "RS_MOMENTUM": _rs_momentum,
+}
+
+ONE_SHOT_PER_DAY = {
+    "RANGE_CONDOR",
+    "SWING_CREDIT",
+    "SWING_TREND",
+    "SWING_REVERSION",
+    "GAP_FADE",
+}
+
+
+def checklist_violations(
+    intent: TradeIntent,
+    ctx: MarketContext,
+    memory: DayMemory,
+    events: list[EventWindow] | None,
+    p: PlaybookParams,
+) -> list[str]:
+    """The Devil's Advocate's four fatal-trap VETO conditions, as deterministic rules."""
+    out: list[str] = []
+    # C1 imminent HIGH event (macro or this symbol) within the block window either side
+    for ev in events or []:
+        if ev.severity.upper() != "HIGH":
+            continue
+        if ev.scope not in {"MACRO", ctx.symbol}:
+            continue
+        if abs(ev.when - ctx.now) <= timedelta(minutes=p.event_block_minutes):
+            out.append(f"C1 HIGH event within {p.event_block_minutes}m")
+    # C2 directional trade fighting BOTH daily and hourly trend
+    if intent.direction == BULL and ctx.d_trend < 0 and ctx.h1_trend < 0:
+        out.append("C2 long against both 1d and 1h downtrend")
+    if intent.direction == BEAR and ctx.d_trend > 0 and ctx.h1_trend > 0:
+        out.append("C2 short against both 1d and 1h uptrend")
+    # C3 OI wall leaves < wall_room_r of room (trend trades only; fades target TWAP)
+    if intent.strategy.startswith("TREND"):
+        if intent.direction == BULL and intent.stop_low is not None and ctx.call_wall:
+            risk = ctx.spot - intent.stop_low
+            if 0 < ctx.call_wall - ctx.spot < p.wall_room_r * risk:
+                out.append(f"C3 call wall {ctx.call_wall:.0f} inside {p.wall_room_r}R")
+        if intent.direction == BEAR and intent.stop_high is not None and ctx.put_wall:
+            risk = intent.stop_high - ctx.spot
+            if 0 < ctx.spot - ctx.put_wall < p.wall_room_r * risk:
+                out.append(f"C3 put wall {ctx.put_wall:.0f} inside {p.wall_room_r}R")
+    # C4 same setup already failed today
+    if (ctx.symbol, intent.strategy, intent.direction.value) in memory.stopped:
+        out.append("C4 same setup already stopped out today")
+    return out
+
+
+def generate_intents(
+    ctx: MarketContext,
+    memory: DayMemory,
+    p: PlaybookParams,
+    events: list[EventWindow] | None = None,
+) -> list[tuple[TradeIntent, list[str]]]:
+    """Run every enabled strategy; return (intent, checklist_violations) in priority order."""
+    out: list[tuple[TradeIntent, list[str]]] = []
+    for name in p.enabled:
+        fn = STRATEGIES[name]
+        if name in ONE_SHOT_PER_DAY and memory.fired.get((ctx.symbol, name), 0) >= 1:
+            continue
+        intent = fn(ctx, p)
+        if intent is None:
+            continue
+        violations = checklist_violations(intent, ctx, memory, events, p) if p.checklist else []
+        out.append((intent, violations))
+    return out

@@ -1,0 +1,697 @@
+"""End-to-end advisory trading orchestrator: Scan -> AI #1 -> AI #2 -> AI #1 Final -> Telegram."""
+
+from __future__ import annotations
+
+from datetime import date, datetime
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from ai_automator.agents.graph import DiscretionaryTradingGraph
+from ai_automator.agents.schemas import AgentCycleDecision
+from ai_automator.agents.tools import ResearchToolbox
+from ai_automator.config import AppConfig
+from ai_automator.data.events import EventCalendar
+from ai_automator.data.live_context import LiveContextFetcher
+from ai_automator.data.provider import MarketDataProvider
+from ai_automator.execution_models import (
+    AccountMarginSnapshot,
+    ActivePosition,
+    PositionDirection,
+    RiskVerdict,
+    TradeAction,
+)
+from ai_automator.interfaces.telegram import (
+    AlertNotifier,
+    NullNotifier,
+    StrategyAdvisory,
+)
+from ai_automator.risk.gate import RiskGate
+from ai_automator.risk.levels import enforce_plan_levels
+from ai_automator.risk.state_store import RiskStateStore
+from ai_automator.runtime.advisory_tracker import AdvisoryAlert, AdvisoryTracker
+from ai_automator.runtime.watchdog import FeedWatchdog
+from ai_automator.scanner.engine import FnOScannerEngine
+from ai_automator.strategies.live_engine import RulesDecisionEngine, events_from_calendar
+from ai_automator.strategies.playbook import PlaybookParams
+
+INDEX_SYMBOLS = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"}
+
+INDEX_HEAVYWEIGHTS = (
+    "HDFCBANK",
+    "RELIANCE",
+    "ICICIBANK",
+    "INFY",
+    "TCS",
+    "ITC",
+    "LT",
+    "SBIN",
+    "AXISBANK",
+    "KOTAKBANK",
+)
+
+
+class CycleResult(BaseModel):
+    timestamp: datetime
+    decision: AgentCycleDecision | None = None
+    risk_verdict: RiskVerdict | None = None
+    advisories: list[StrategyAdvisory] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+
+
+class TradingEngineOrchestrator:
+    """Coordinates Stage-1 scanning, 2-AI debate + synthesis, RiskGate sizing, and Telegram."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        provider: MarketDataProvider,
+        scanner: FnOScannerEngine,
+        graph: DiscretionaryTradingGraph,
+        risk_gate: RiskGate,
+        risk_store: RiskStateStore,
+        notifier: AlertNotifier | None = None,
+        watchdog: FeedWatchdog | None = None,
+        enable_research_tools: bool = False,
+        account_snapshot: AccountMarginSnapshot | None = None,
+        context_fetcher: LiveContextFetcher | None = None,
+        advisory_tracker: AdvisoryTracker | None = None,
+    ) -> None:
+        self.config = config
+        self.provider = provider
+        self.scanner = scanner
+        self.graph = graph
+        self.risk_gate = risk_gate
+        self.risk_store = risk_store
+        self.notifier = notifier or NullNotifier()
+        self.watchdog = watchdog or FeedWatchdog(config.runtime)
+        self.enable_research_tools = enable_research_tools
+        self._account_snapshot = account_snapshot
+        self.context_fetcher = context_fetcher
+        self.advisory_tracker = advisory_tracker or AdvisoryTracker(config.storage.sqlite_path)
+        self.rules_engine: RulesDecisionEngine | None = None
+        if config.runtime.decision_engine == "rules":
+            params = PlaybookParams()
+            if config.runtime.rules_strategies:
+                from dataclasses import replace as _replace
+
+                params = _replace(params, enabled=tuple(config.runtime.rules_strategies))
+            self.rules_engine = RulesDecisionEngine(
+                provider,
+                params=params,
+                events=events_from_calendar(EventCalendar.from_yaml(config.storage.events_path)),
+            )
+        self.paused_entries: bool = False
+        self._session_date: date | None = None
+        self._session_memory: list[dict[str, Any]] = []
+        self._flow_snapshots: dict[str, list[dict[str, Any]]] = {}
+
+    def _get_session_history(self, trading_date: date) -> list[dict[str, Any]]:
+        if self._session_date != trading_date:
+            self._session_date = trading_date
+            self._session_memory = []
+            self._flow_snapshots = {}
+        return list(self._session_memory)
+
+    def _update_and_compute_flow_velocity(
+        self,
+        now_ist: datetime,
+        briefs_by_sym: dict[str, Any],
+    ) -> dict[str, dict[str, Any]]:
+        """Track per-symbol intraday OI/IV snapshots and compute 15m-60m flow velocity."""
+        if self._session_date != now_ist.date():
+            self._session_date = now_ist.date()
+            self._session_memory = []
+            self._flow_snapshots = {}
+
+        velocity_out: dict[str, dict[str, Any]] = {}
+        for sym, brief in briefs_by_sym.items():
+            deriv = brief.derivatives
+            snap = {
+                "ts": now_ist,
+                "spot": brief.structure.spot_price,
+                "pcr_oi": deriv.pcr_oi,
+                "atm_iv": deriv.atm_iv,
+                "futures_basis_pct": deriv.futures_basis_pct,
+                "call_wall_strike": deriv.call_oi_wall.strike if deriv.call_oi_wall else None,
+                "call_wall_oi": deriv.call_oi_wall.oi if deriv.call_oi_wall else None,
+                "put_wall_strike": deriv.put_oi_wall.strike if deriv.put_oi_wall else None,
+                "put_wall_oi": deriv.put_oi_wall.oi if deriv.put_oi_wall else None,
+            }
+            history = self._flow_snapshots.setdefault(sym, [])
+            if history:
+                # Compare against oldest snapshot within ~60 minutes (at least 1 bar back)
+                ref = history[0]
+                for prev in history:
+                    age_min = (now_ist - prev["ts"]).total_seconds() / 60.0
+                    if 15.0 <= age_min <= 65.0:
+                        ref = prev
+                        break
+                lookback_min = round((now_ist - ref["ts"]).total_seconds() / 60.0, 1)
+                vel: dict[str, Any] = {"lookback_minutes": lookback_min}
+                if snap["pcr_oi"] is not None and ref["pcr_oi"] is not None:
+                    vel["pcr_oi_delta"] = round(snap["pcr_oi"] - ref["pcr_oi"], 3)
+                if snap["atm_iv"] is not None and ref["atm_iv"] is not None:
+                    vel["atm_iv_delta"] = round(snap["atm_iv"] - ref["atm_iv"], 2)
+                if snap["futures_basis_pct"] is not None and ref["futures_basis_pct"] is not None:
+                    vel["futures_basis_pct_delta"] = round(
+                        snap["futures_basis_pct"] - ref["futures_basis_pct"], 3
+                    )
+                if (
+                    snap["call_wall_oi"]
+                    and ref["call_wall_oi"]
+                    and snap["call_wall_strike"] == ref["call_wall_strike"]
+                ):
+                    chg = (snap["call_wall_oi"] - ref["call_wall_oi"]) / ref["call_wall_oi"] * 100.0
+                    vel["call_wall_oi_delta_pct"] = round(chg, 2)
+                    vel["call_wall_trend"] = (
+                        "UNWINDING" if chg <= -5.0 else ("BUILDING" if chg >= 5.0 else "STEADY")
+                    )
+                if (
+                    snap["put_wall_oi"]
+                    and ref["put_wall_oi"]
+                    and snap["put_wall_strike"] == ref["put_wall_strike"]
+                ):
+                    chg = (snap["put_wall_oi"] - ref["put_wall_oi"]) / ref["put_wall_oi"] * 100.0
+                    vel["put_wall_oi_delta_pct"] = round(chg, 2)
+                    vel["put_wall_trend"] = (
+                        "UNWINDING" if chg <= -5.0 else ("BUILDING" if chg >= 5.0 else "STEADY")
+                    )
+                velocity_out[sym] = vel
+
+            history.append(snap)
+            if len(history) > 6:
+                self._flow_snapshots[sym] = history[-6:]
+
+        return velocity_out
+
+    def _record_session_memory(
+        self,
+        now_ist: datetime,
+        regime: str,
+        spot_prices: dict[str, float],
+        decision: AgentCycleDecision,
+        advisories: list[StrategyAdvisory],
+    ) -> None:
+        if self._session_date != now_ist.date():
+            self._session_date = now_ist.date()
+            self._session_memory = []
+        entry: dict[str, Any] = {
+            "time_ist": now_ist.strftime("%H:%M"),
+            "regime": regime,
+            "spot_prices": spot_prices,
+            "final_status": decision.final_status,
+            "advisories": [
+                {
+                    "underlying": adv.underlying,
+                    "verdict": adv.verdict_label,
+                    "action": adv.action,
+                    "direction": adv.direction,
+                    "lots": adv.approved_lots,
+                    "size_scale": adv.position_size_scale,
+                    "final_call": adv.final_decision_rationale[:140],
+                }
+                for adv in advisories
+            ],
+        }
+        self._session_memory.append(entry)
+        if len(self._session_memory) > 12:
+            self._session_memory = self._session_memory[-12:]
+
+    def _get_account_snapshot(self, now_ist: datetime) -> AccountMarginSnapshot:
+        if self._account_snapshot is not None:
+            return self._account_snapshot
+        col_total = self.config.upstox.paper_collateral_inr
+        return AccountMarginSnapshot(
+            timestamp=now_ist,
+            cash_balance_inr=self.config.upstox.paper_cash_inr,
+            liquidbees_value_inr=col_total * self.config.collateral.liquidbees_pct,
+            niftybees_value_inr=col_total * self.config.collateral.niftybees_pct,
+            utilized_margin_inr=0.0,
+        )
+
+    async def startup_check(self, now_ist: datetime | None = None) -> bool:
+        feed_ok = await self.provider.ping()
+        if not feed_ok:
+            await self.notifier.send_alert(
+                "Startup Feed Warning",
+                "Market data provider ping failed during startup check.",
+                urgent=True,
+            )
+        return feed_ok
+
+    async def check_watchdog(self, now_ist: datetime) -> None:
+        feed_ok = await self.provider.ping()
+        for event in self.watchdog.evaluate(now_ist=now_ist, feed_ok=feed_ok):
+            urgent = event.kind == "FEED_DISCONNECTED" or "FAILED" in event.message
+            await self.notifier.send_alert(event.kind, event.message, urgent=urgent)
+
+    async def check_advisory_alerts(self, now_ist: datetime) -> list[AdvisoryAlert]:
+        """Monitor open tracked advisories for SL / 60% Trail / Target / EOD Telegram alerts."""
+        open_tracked = self.advisory_tracker.get_open_tracked(trading_date=now_ist.date())
+        if not open_tracked:
+            return []
+        meta = {a.advisory_id: (a.strategy, a.direction) for a in open_tracked}
+        spot_by_sym: dict[str, float] = {}
+        for sym in {a.underlying for a in open_tracked}:
+            for tf in ("5m", "15m"):
+                try:
+                    df = await self.provider.get_candles(sym, tf, limit=2, as_of=now_ist)
+                    if not df.empty:
+                        spot_by_sym[sym] = float(df["close"].iloc[-1])
+                        break
+                except Exception:
+                    continue
+        alerts = self.advisory_tracker.evaluate_live_alerts(
+            spot_by_symbol=spot_by_sym,
+            now_ist=now_ist,
+            squareoff_ist=self.config.risk.auto_squareoff_ist,
+        )
+        for alert in alerts:
+            await self.notifier.send_alert(alert.title, alert.body, urgent=alert.urgent)
+            strategy, direction = meta.get(alert.advisory_id, ("", ""))
+            if self.rules_engine is not None and strategy and alert.title.startswith("EXIT ALERT"):
+                self.rules_engine.record_stop(alert.underlying, strategy, direction)
+        return alerts
+
+    def _tracked_as_positions(self, now_ist: datetime) -> list[ActivePosition]:
+        """Open tracked advisories as pseudo-positions so caps/locks work in advisory mode."""
+        out: list[ActivePosition] = []
+        for a in self.advisory_tracker.get_open_tracked(trading_date=now_ist.date()):
+            try:
+                out.append(
+                    ActivePosition(
+                        position_id=f"ADV-{a.advisory_id}",
+                        plan_id=f"ADV-{a.advisory_id}",
+                        underlying=a.underlying,
+                        sector="INDEX" if a.underlying in INDEX_SYMBOLS else a.underlying,
+                        is_index=a.underlying in INDEX_SYMBOLS,
+                        action=TradeAction(a.action),
+                        direction=PositionDirection(a.direction),
+                        lots=max(1, a.approved_lots),
+                        max_loss_cap_inr=1.0,
+                        margin_used_inr=0.0,
+                        opened_at=a.created_at,
+                        product="NRML" if a.product == "NRML" else "MIS",
+                    )
+                )
+            except ValueError:
+                continue
+        return out
+
+    @staticmethod
+    def _exit_plan_text(intent) -> str:
+        if intent.holding == "swing" and intent.premium_target_pct is not None:
+            return (
+                f"Book at {intent.premium_target_pct:.0%} of credit, or exit if spot crosses a "
+                f"short strike / loss hits {intent.premium_stop_mult}x credit; otherwise flatten "
+                "at the open on expiry day."
+            )
+        if intent.holding == "swing":
+            return (
+                "Stop judged on the 15:15 close; target on spot; max hold "
+                f"{intent.max_hold_days} sessions; flatten the session before expiry."
+            )
+        if intent.strategy == "RANGE_FADE":
+            return (
+                "Mean-reversion: target session TWAP; stop beyond the session extreme; "
+                "flat by 15:10."
+            )
+        return "Stop/target on spot (>= 2R); flat by 15:10 IST."
+
+    async def _run_rules_cycle(self, now_ist: datetime) -> CycleResult:
+        """Deterministic playbook cycle: rules -> checklist -> RiskGate -> Telegram advisory."""
+        assert self.rules_engine is not None
+        notes: list[str] = []
+        daily_state = self.risk_store.load_daily_state(now_ist.date())
+        positions = self.risk_store.get_open_positions() + self._tracked_as_positions(now_ist)
+        proposals = await self.rules_engine.propose(now_ist, self.config.runtime.rules_symbols)
+        advisories: list[StrategyAdvisory] = []
+        last_verdict: RiskVerdict | None = None
+        for rp in proposals:
+            it = rp.intent
+            product = "NRML" if it.holding == "swing" else "MIS"
+            if any(p.underlying == it.underlying and p.product == product for p in positions):
+                continue
+            if rp.violations:
+                notes.append(f"{it.underlying} {it.strategy} blocked: {'; '.join(rp.violations)}")
+                continue
+            if rp.plan is None:
+                notes.append(f"{it.underlying} {it.strategy}: no liquid legs for structure")
+                continue
+            verdict = self.risk_gate.evaluate_entry(
+                plan=rp.plan,
+                account=self._get_account_snapshot(now_ist),
+                state=daily_state,
+                active_positions=positions,
+                now_ist=now_ist,
+            )
+            last_verdict = verdict
+            if not verdict.approved:
+                reasons = "; ".join(verdict.reasons)
+                notes.append(f"{it.underlying} {it.strategy} risk gate: {reasons}")
+                continue
+            plan = rp.plan
+            lot = plan.legs[0].lot_size if plan.legs else 0
+            advisory = StrategyAdvisory(
+                timestamp=now_ist,
+                regime=it.strategy,
+                underlying=plan.underlying,
+                should_trade=True,
+                verdict_label="TAKE_TRADE",
+                action=plan.action.value,
+                direction=plan.direction.value,
+                legs_summary=[
+                    f"{leg.side.value} {leg.symbol} @ {leg.reference_price:.2f}"
+                    for leg in plan.legs
+                ],
+                approved_lots=verdict.approved_lots,
+                total_quantity=verdict.approved_lots * lot,
+                position_size_scale=plan.position_size_scale,
+                max_loss_cap_inr=verdict.max_loss_cap_inr,
+                estimated_margin_inr=verdict.estimated_margin_inr,
+                computed_rr=verdict.computed_rr,
+                invalidation_low=plan.invalidation_price_low,
+                invalidation_high=plan.invalidation_price_high,
+                target_price=plan.target_underlying_price,
+                initial_thesis=it.reason,
+                counter_argument=(
+                    "All 4 checks passed (event, MTF trend, OI wall room, repeat failure)"
+                ),
+                final_decision_rationale=f"Rules playbook {it.strategy}",
+                product=product,
+                strategy=it.strategy,
+                expiry=plan.legs[0].expiry.isoformat() if plan.legs else None,
+                exit_plan=self._exit_plan_text(it),
+            )
+            await self.notifier.send_strategy_advisory(advisory)
+            self.advisory_tracker.record_advisory(
+                advisory,
+                entry_spot=rp.context.spot,
+                auto_track=self.config.runtime.auto_track_advisories,
+            )
+            self.rules_engine.record_fired(it.underlying, it.strategy)
+            positions = positions + self._tracked_as_positions(now_ist)[-1:]
+            advisories.append(advisory)
+        return CycleResult(
+            timestamp=now_ist, risk_verdict=last_verdict, advisories=advisories, notes=notes
+        )
+
+    def _build_desk_context(
+        self,
+        now_ist: datetime,
+        scan_report: Any,
+    ) -> dict[str, Any]:
+        """Build session-phase, Nifty heavyweight matrix, and rolling post-trade scorecard."""
+        cur_min = now_ist.hour * 60 + now_ist.minute
+        mins_to_close = max(0, (15 * 60 + 30) - cur_min)
+        sq_h, sq_m = (int(x) for x in self.config.risk.auto_squareoff_ist.split(":"))
+        mins_to_sq = max(0, (sq_h * 60 + sq_m) - cur_min)
+
+        if cur_min < 9 * 60 + 30:
+            phase = "OPENING_VOLATILITY"
+        elif cur_min < 11 * 60:
+            phase = "MORNING_EXPANSION"
+        elif cur_min < 13 * 60 + 15:
+            phase = "MIDDAY_THETA_CHOP"
+        elif cur_min < 14 * 60 + 45:
+            phase = "AFTERNOON_TREND"
+        else:
+            phase = "CLOSING_WINDOW"
+
+        expiry_nearby = any(b.dte <= 1 for b in scan_report.shortlisted if b.universe_item.is_index)
+
+        radar_by_sym = {r.symbol: r for r in scan_report.universe_radar}
+        heavyweights: list[dict[str, Any]] = []
+        bull_hw = 0
+        bear_hw = 0
+        for sym in INDEX_HEAVYWEIGHTS:
+            row = radar_by_sym.get(sym)
+            if row is None:
+                continue
+            if row.intraday_change_pct > 0.15:
+                bull_hw += 1
+            elif row.intraday_change_pct < -0.15:
+                bear_hw += 1
+            heavyweights.append(
+                {
+                    "symbol": sym,
+                    "chg_pct": round(row.intraday_change_pct, 2),
+                    "alignment": row.mtf_alignment,
+                    "vwap_atr": row.vwap_distance_atr,
+                    "rvol": row.rvol,
+                }
+            )
+
+        scorecard = self.advisory_tracker.get_recent_scorecard(
+            as_of_date=now_ist.date(), lookback_days=10
+        )
+
+        return {
+            "session_phase": {
+                "as_of_ist": now_ist.isoformat(),
+                "time_ist": now_ist.strftime("%H:%M"),
+                "phase": phase,
+                "minutes_to_close": mins_to_close,
+                "minutes_to_squareoff": mins_to_sq,
+                "is_index_expiry_nearby": expiry_nearby,
+            },
+            "nifty_heavyweight_matrix": {
+                "bullish_count": bull_hw,
+                "bearish_count": bear_hw,
+                "components": heavyweights,
+            },
+            "advisory_scorecard_10d": scorecard,
+        }
+
+    async def run_decision_cycle(
+        self,
+        now_ist: datetime,
+        render_charts: bool = True,
+    ) -> CycleResult:
+        """Run one full Scan -> AI #1 Proposal -> AI #2 Critique -> AI #1 Final -> Telegram."""
+        notes: list[str] = []
+        if self.paused_entries:
+            notes.append("Advisory cycles paused by operator")
+            return CycleResult(timestamp=now_ist, notes=notes)
+        if self.rules_engine is not None:
+            return await self._run_rules_cycle(now_ist)
+
+        scan_report = await self.scanner.run_scan(as_of=now_ist, render_charts=render_charts)
+        briefs_by_sym = {b.universe_item.symbol: b for b in scan_report.shortlisted}
+        daily_state = self.risk_store.load_daily_state(now_ist.date())
+        open_positions = self.risk_store.get_open_positions()
+
+        toolbox = (
+            ResearchToolbox(
+                scanner=self.scanner,
+                config=self.config,
+                scan_report=scan_report,
+                as_of=now_ist,
+            )
+            if self.enable_research_tools
+            else None
+        )
+
+        session_history = self._get_session_history(now_ist.date())
+        flow_velocity = self._update_and_compute_flow_velocity(now_ist, briefs_by_sym)
+        desk_context = self._build_desk_context(now_ist, scan_report)
+        live_context_dict: dict[str, Any] = {}
+        if self.context_fetcher is not None and self.config.runtime.enable_live_context:
+            try:
+                ctx = await self.context_fetcher.fetch(
+                    now_ist=now_ist,
+                    symbols=list(briefs_by_sym.keys()),
+                )
+                live_context_dict = ctx.model_dump(mode="json")
+            except Exception:
+                live_context_dict = {}
+
+        decision = await self.graph.run_cycle(
+            scan_report=scan_report,
+            active_positions=open_positions,
+            daily_state=daily_state,
+            lessons=[],
+            now_ist=now_ist,
+            research_toolbox=toolbox,
+            session_history=session_history,
+            live_context=live_context_dict,
+            flow_velocity=flow_velocity,
+            desk_context=desk_context,
+        )
+        if toolbox is not None:
+            briefs_by_sym.update(toolbox.discovered_briefs)
+
+        spot_prices = {
+            sym: round(b.structure.spot_price, 2)
+            for sym, b in list(briefs_by_sym.items())[:8]
+        }
+        regime = decision.screener.market_regime.value
+
+        raw_proposals = decision.proposals or (
+            [decision.proposal] if decision.proposal is not None else []
+        )
+        initial_proposals = [
+            p for p in raw_proposals if p.should_trade and p.action != TradeAction.NO_TRADE
+        ]
+        if not initial_proposals:
+            self._record_session_memory(now_ist, regime, spot_prices, decision, [])
+            return CycleResult(timestamp=now_ist, decision=decision, notes=notes)
+
+        plans = decision.trade_plans or (
+            [decision.trade_plan] if decision.trade_plan is not None else []
+        )
+        plans_by_sym = {p.underlying: p for p in plans}
+        critiques = decision.critiques or (
+            [decision.critique] if decision.critique is not None else []
+        )
+        final_decisions = decision.final_decisions or (
+            [decision.final_decision] if decision.final_decision is not None else []
+        )
+
+        advisories: list[StrategyAdvisory] = []
+        last_verdict: RiskVerdict | None = None
+
+        for idx, prop in enumerate(initial_proposals):
+            critique = critiques[idx] if idx < len(critiques) else None
+            final_dec = final_decisions[idx] if idx < len(final_decisions) else None
+            brief = briefs_by_sym.get(prop.underlying)
+            chart_path = ""
+            plan = plans_by_sym.get(prop.underlying)
+
+            if plan is None:
+                advisory = StrategyAdvisory(
+                    timestamp=now_ist,
+                    regime=regime,
+                    underlying=prop.underlying,
+                    should_trade=False,
+                    verdict_label="NO_TRADE_AFTER_DEBATE",
+                    action=prop.action.value,
+                    direction=prop.direction.value,
+                    legs_summary=[f"{leg.side.value} {leg.symbol}" for leg in prop.legs],
+                    invalidation_low=prop.invalidation_price_low,
+                    invalidation_high=prop.invalidation_price_high,
+                    target_price=prop.target_underlying_price,
+                    initial_thesis=prop.thesis,
+                    counter_argument=critique.counter_thesis if critique else "",
+                    risk_flags=list(critique.risk_flags) if critique else [],
+                    final_decision_rationale=(
+                        final_dec.final_rationale
+                        if final_dec and final_dec.final_rationale
+                        else decision.status_reason
+                    ),
+                    rebuttal=final_dec.counter_argument_rebuttal if final_dec else "",
+                    chart_path=chart_path,
+                )
+                await self.notifier.send_strategy_advisory(advisory)
+                self.advisory_tracker.record_advisory(
+                    advisory,
+                    entry_spot=brief.structure.spot_price if brief else 0.0,
+                    auto_track=False,
+                )
+                advisories.append(advisory)
+                continue
+
+            if brief is not None:
+                plan, level_notes = enforce_plan_levels(
+                    plan,
+                    spot=brief.structure.spot_price,
+                    atr_15m=brief.structure.atr_15m,
+                    min_stop_atr_mult=self.config.risk.min_stop_atr_mult,
+                    min_target_r=self.config.risk.min_target_r,
+                )
+                notes.extend(level_notes)
+            account = self._get_account_snapshot(now_ist)
+            open_adv_syms = {
+                a.underlying
+                for a in self.advisory_tracker.get_open_tracked(trading_date=now_ist.date())
+            }
+            verdict = self.risk_gate.evaluate_entry(
+                plan=plan,
+                account=account,
+                state=daily_state,
+                active_positions=open_positions,
+                now_ist=now_ist,
+                pending_symbols=open_adv_syms,
+            )
+            last_verdict = verdict
+
+            lot_size = plan.legs[0].lot_size if plan.legs else 0
+            legs_summary = [
+                f"{leg.side.value} {leg.symbol} @ {leg.reference_price:.2f}"
+                for leg in plan.legs
+            ]
+            if verdict.approved:
+                advisory = StrategyAdvisory(
+                    timestamp=now_ist,
+                    regime=regime,
+                    underlying=plan.underlying,
+                    should_trade=True,
+                    verdict_label="TAKE_TRADE",
+                    action=plan.action.value,
+                    direction=plan.direction.value,
+                    legs_summary=legs_summary,
+                    approved_lots=verdict.approved_lots,
+                    total_quantity=verdict.approved_lots * lot_size,
+                    position_size_scale=plan.position_size_scale,
+                    max_loss_cap_inr=verdict.max_loss_cap_inr,
+                    estimated_margin_inr=verdict.estimated_margin_inr,
+                    computed_rr=verdict.computed_rr,
+                    invalidation_low=plan.invalidation_price_low,
+                    invalidation_high=plan.invalidation_price_high,
+                    target_price=plan.target_underlying_price,
+                    initial_thesis=plan.thesis,
+                    counter_argument=critique.counter_thesis if critique else "",
+                    risk_flags=list(critique.risk_flags) if critique else [],
+                    final_decision_rationale=(
+                        final_dec.final_rationale
+                        if final_dec and final_dec.final_rationale
+                        else plan.final_decision_notes
+                    ),
+                    rebuttal=final_dec.counter_argument_rebuttal if final_dec else "",
+                    chart_path=chart_path,
+                )
+            else:
+                notes.extend(verdict.reasons)
+                advisory = StrategyAdvisory(
+                    timestamp=now_ist,
+                    regime=regime,
+                    underlying=plan.underlying,
+                    should_trade=False,
+                    verdict_label="NO_TRADE_RISK_GATE",
+                    action=plan.action.value,
+                    direction=plan.direction.value,
+                    legs_summary=legs_summary,
+                    position_size_scale=plan.position_size_scale,
+                    computed_rr=verdict.computed_rr,
+                    invalidation_low=plan.invalidation_price_low,
+                    invalidation_high=plan.invalidation_price_high,
+                    target_price=plan.target_underlying_price,
+                    initial_thesis=plan.thesis,
+                    counter_argument=critique.counter_thesis if critique else "",
+                    risk_flags=list(critique.risk_flags) if critique else [],
+                    final_decision_rationale=(
+                        final_dec.final_rationale
+                        if final_dec and final_dec.final_rationale
+                        else plan.final_decision_notes
+                    ),
+                    rebuttal=final_dec.counter_argument_rebuttal if final_dec else "",
+                    risk_gate_reasons=list(verdict.reasons),
+                    chart_path=chart_path,
+                )
+            await self.notifier.send_strategy_advisory(advisory)
+            self.advisory_tracker.record_advisory(
+                advisory,
+                entry_spot=brief.structure.spot_price if brief else 0.0,
+                auto_track=self.config.runtime.auto_track_advisories,
+            )
+            advisories.append(advisory)
+
+        self._record_session_memory(now_ist, regime, spot_prices, decision, advisories)
+        return CycleResult(
+            timestamp=now_ist,
+            decision=decision,
+            risk_verdict=last_verdict,
+            advisories=advisories,
+            notes=notes,
+        )

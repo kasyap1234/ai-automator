@@ -1,0 +1,26 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+*.egg-info/
+.env
+*.db
+*.sqlite
+*.sqlite3
+data/recordings/
+data/charts/
+
+# secrets & local env
+.env.*
+!.env.example
+
+# downloaded / generated market data and benchmark artifacts
+data/upstox_nse_instruments.json.gz
+data/*_work*/
+data/**/charts/
+*.parquet

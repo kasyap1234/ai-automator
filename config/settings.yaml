@@ -1,0 +1,119 @@
+upstox:
+  base_url: "https://api.upstox.com"
+  access_token_env: "UPSTOX_ACCESS_TOKEN"
+  instruments_url: "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
+  instruments_cache_path: "data/upstox_nse_instruments.json.gz"
+  timeout_seconds: 20.0
+  max_universe_symbols: 0
+  paper_cash_inr: 500000.0
+  paper_collateral_inr: 500000.0
+
+collateral:
+  liquidbees_pct: 0.70
+  niftybees_pct: 0.30
+  haircut_pct: 0.10
+
+liquidity:
+  max_bid_ask_spread_pct: 1.5
+  min_atm_oi: 50000
+  min_atm_volume: 1000
+  min_option_ltp: 5.0
+  strike_window: 10  # menu must reach 8-10 strikes OTM for wider debit spreads
+  min_abs_delta: 0.15
+  max_abs_delta: 0.75
+
+expiry:
+  auto_roll_0dte: true
+  stock_monthly_roll_dte: 2
+
+scanner:
+  top_n_candidates: 10
+  timeframes: ["1d", "1h", "15m", "5m"]
+  pivot_left: 3
+  pivot_right: 3
+  atr_period: 14
+  rvol_period: 20
+  rvol_spike_threshold: 2.0
+  pillar_weights:
+    structure: 0.45
+    derivatives: 0.35
+    relative_strength: 0.20
+
+risk:
+  max_risk_per_trade_pct: 2.5
+  max_daily_drawdown_pct: 5.0
+  max_concurrent_trades: 5
+  max_correlated_positions: 3  # intraday + positional books can coexist on indices
+  max_collateral_utilization_pct: 80.0
+  min_risk_reward: 0.9
+  min_credit_risk_reward: 0.10  # far-OTM credit spreads: low R:R, 70-95% win rate in backtests
+  max_charges_to_reward_pct: 20.0  # 4-leg credit structures carry more brokerage
+  max_trades_per_day: 6
+  entry_start_ist: "09:30"
+  entry_end_ist: "14:30"
+  auto_squareoff_ist: "15:10"
+  symbol_cooldown_minutes: 30
+  max_attempts_per_symbol_per_day: 2
+  consecutive_loss_trigger: 2
+  consecutive_loss_pause_minutes: 45
+  consecutive_loss_size_multiplier: 0.5
+  min_stop_atr_mult: 1.0  # stops closer than 1x ATR(15m) get pushed out before sizing
+  min_target_r: 2.0  # targets below 2R get extended (backtest: 1.5R -> 2R lifted net PnL)
+  swing_entry_start_ist: "14:30"  # positional (NRML) entries are decided near the close
+  swing_entry_end_ist: "15:20"
+  max_swing_positions: 2
+
+execution:
+  market_protection_pct: 1.5
+  default_tick_size: 0.05
+  product: "MIS"
+
+llm:
+  screener:
+    backend: "codex_cli"
+    model: "gpt-5.6-luna"
+    reasoning_effort: "low"
+    timeout_seconds: 60.0
+  trader:
+    backend: "codex_cli"
+    model: "gpt-6-luna"
+    reasoning_effort: "medium"
+    timeout_seconds: 120.0
+  devils_advocate:
+    backend: "codex_cli"
+    model: "gpt-5.6-terra"
+    reasoning_effort: "medium"
+    timeout_seconds: 120.0
+  fallback:
+    backend: "litellm"
+    model: "gemini/gemini-2.5-flash"
+    daily_budget_inr: 50.0
+
+charts:
+  output_dir: "data/charts"
+  style: "nightclouds"
+  lookback_15m: 60
+  lookback_5m: 75
+  level_visibility_pct: 2.5
+
+storage:
+  recordings_dir: "data/recordings"
+  sqlite_path: "data/state.db"
+  events_path: "config/events.yaml"
+
+runtime:
+  # "rules" = deterministic backtested playbook (no LLM calls). "ai" = LLM debate graph (off).
+  decision_engine: "rules"
+  rules_symbols: ["NIFTY", "BANKNIFTY"]  # widen after the 24-symbol universe backtest
+  enable_final_synthesis: true
+  bypass_screener: true
+  enable_live_context: true
+  enable_event_wakeups: true
+  auto_track_advisories: true
+  premarket_ping_ist: "08:55"
+  feed_disconnect_alert_seconds: 30
+
+telegram:
+  enabled: false
+  bot_token_env: "TELEGRAM_BOT_TOKEN"
+  chat_id_env: "TELEGRAM_CHAT_ID"

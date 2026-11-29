@@ -1,0 +1,56 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ai-automator"
+version = "0.1.0"
+description = "AI F&O Discretionary Trader using OpenAlgo MCP, deterministic multi-pillar math, and multimodal LLM reasoning"
+readme = "DESIGN.md"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "pydantic>=2.7",
+    "pydantic-settings>=2.3",
+    "pyyaml>=6.0",
+    "httpx>=0.27",
+    "pandas>=2.2",
+    "numpy>=2.0",
+    "pyarrow>=17.0",
+    "mplfinance>=0.12.10b0",
+    "matplotlib>=3.9",
+    "Pillow>=10.4",
+    "six>=1.16",
+    "langgraph>=0.2",
+    "fastapi>=0.115",
+    "uvicorn>=0.32",
+]
+
+[project.optional-dependencies]
+litellm = [
+    "litellm>=1.50",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.2",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+ai-automator = "ai_automator.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ai_automator"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

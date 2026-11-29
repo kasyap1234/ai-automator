@@ -1,0 +1,218 @@
+"""Typed configuration models and YAML loader."""
+
+from __future__ import annotations
+
+from datetime import time
+from pathlib import Path
+from typing import Literal
+
+import yaml
+from pydantic import BaseModel, Field, model_validator
+
+
+def _parse_hhmm(value: str) -> time:
+    parts = value.strip().split(":")
+    if len(parts) != 2:
+        raise ValueError(f"Invalid HH:MM time format: {value!r}")
+    hour, minute = int(parts[0]), int(parts[1])
+    return time(hour=hour, minute=minute)
+
+
+class UpstoxConfig(BaseModel):
+    base_url: str = "https://api.upstox.com"
+    access_token_env: str = "UPSTOX_ACCESS_TOKEN"
+    instruments_url: str = (
+        "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
+    )
+    instruments_cache_path: str = "data/upstox_nse_instruments.json.gz"
+    timeout_seconds: float = Field(default=20.0, gt=0)
+    max_universe_symbols: int = Field(default=0, ge=0)
+    paper_cash_inr: float = Field(default=500_000.0, gt=0)
+    paper_collateral_inr: float = Field(default=500_000.0, ge=0)
+
+
+class CollateralConfig(BaseModel):
+    liquidbees_pct: float = Field(default=0.70, ge=0.0, le=1.0)
+    niftybees_pct: float = Field(default=0.30, ge=0.0, le=1.0)
+    haircut_pct: float = Field(default=0.10, ge=0.0, lt=1.0)
+
+    @model_validator(mode="after")
+    def _validate_weights(self) -> CollateralConfig:
+        total = self.liquidbees_pct + self.niftybees_pct
+        if abs(total - 1.0) > 1e-6:
+            raise ValueError(
+                f"Collateral weights must sum to 1.0 (got {total:.4f})"
+            )
+        return self
+
+
+class LiquidityConfig(BaseModel):
+    max_bid_ask_spread_pct: float = Field(default=1.5, gt=0.0, le=20.0)
+    min_atm_oi: int = Field(default=50_000, ge=0)
+    min_atm_volume: int = Field(default=1_000, ge=0)
+    min_option_ltp: float = Field(default=5.0, gt=0.0)
+    strike_window: int = Field(default=5, ge=1, le=20)
+    min_abs_delta: float = Field(default=0.15, ge=0.0, le=1.0)
+    max_abs_delta: float = Field(default=0.75, ge=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def _validate_delta_range(self) -> LiquidityConfig:
+        if self.min_abs_delta >= self.max_abs_delta:
+            raise ValueError("min_abs_delta must be strictly less than max_abs_delta")
+        return self
+
+
+class ExpiryConfig(BaseModel):
+    auto_roll_0dte: bool = True
+    stock_monthly_roll_dte: int = Field(default=2, ge=0, le=10)
+
+
+class PillarWeights(BaseModel):
+    structure: float = Field(default=0.45, ge=0.0, le=1.0)
+    derivatives: float = Field(default=0.35, ge=0.0, le=1.0)
+    relative_strength: float = Field(default=0.20, ge=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def _validate_sum(self) -> PillarWeights:
+        total = self.structure + self.derivatives + self.relative_strength
+        if abs(total - 1.0) > 1e-6:
+            raise ValueError(f"Pillar weights must sum to 1.0 (got {total:.4f})")
+        return self
+
+
+class ScannerConfig(BaseModel):
+    top_n_candidates: int = Field(default=5, ge=1, le=25)
+    timeframes: list[Literal["1d", "1h", "15m", "5m"]] = Field(
+        default_factory=lambda: ["1d", "1h", "15m", "5m"]
+    )
+    pivot_left: int = Field(default=3, ge=1, le=10)
+    pivot_right: int = Field(default=3, ge=1, le=10)
+    atr_period: int = Field(default=14, ge=2, le=50)
+    rvol_period: int = Field(default=20, ge=2, le=100)
+    rvol_spike_threshold: float = Field(default=2.0, gt=1.0)
+    pillar_weights: PillarWeights = Field(default_factory=PillarWeights)
+
+
+class RiskConfig(BaseModel):
+    max_risk_per_trade_pct: float = Field(default=2.0, gt=0.0, le=10.0)
+    max_daily_drawdown_pct: float = Field(default=5.0, gt=0.0, le=25.0)
+    max_concurrent_trades: int = Field(default=5, ge=1, le=20)
+    max_correlated_positions: int = Field(default=2, ge=1, le=10)
+    max_collateral_utilization_pct: float = Field(default=80.0, gt=0.0, le=95.0)
+    min_risk_reward: float = Field(default=1.2, gt=0.0, le=10.0)
+    min_credit_risk_reward: float = Field(default=0.35, gt=0.0, le=5.0)
+    max_charges_to_reward_pct: float = Field(default=12.0, gt=0.0, le=100.0)
+    max_trades_per_day: int = Field(default=0, ge=0, le=50)
+    entry_start_ist: str = "09:30"
+    entry_end_ist: str = "14:30"
+    auto_squareoff_ist: str = "15:10"  # MIS (intraday) only; NRML positions carry overnight
+    swing_entry_start_ist: str = "14:30"
+    swing_entry_end_ist: str = "15:20"
+    max_swing_positions: int = Field(default=2, ge=0, le=10)
+    symbol_cooldown_minutes: int = Field(default=30, ge=0)
+    max_attempts_per_symbol_per_day: int = Field(default=2, ge=1)
+    consecutive_loss_trigger: int = Field(default=2, ge=1)
+    consecutive_loss_pause_minutes: int = Field(default=45, ge=0)
+    consecutive_loss_size_multiplier: float = Field(default=0.5, gt=0.0, le=1.0)
+    # Pre-entry level hygiene (0 disables). Backtests on recorded NIFTY/BANKNIFTY chains showed
+    # stops inside 1x ATR(15m) get wicked out and sub-2R targets cap winners too early.
+    min_stop_atr_mult: float = Field(default=1.0, ge=0.0, le=5.0)
+    min_target_r: float = Field(default=2.0, ge=0.0, le=10.0)
+
+    @model_validator(mode="after")
+    def _validate_windows(self) -> RiskConfig:
+        start = _parse_hhmm(self.entry_start_ist)
+        end = _parse_hhmm(self.entry_end_ist)
+        squareoff = _parse_hhmm(self.auto_squareoff_ist)
+        if start >= end:
+            raise ValueError("entry_start_ist must be earlier than entry_end_ist")
+        if end >= squareoff:
+            raise ValueError("entry_end_ist must be earlier than auto_squareoff_ist")
+        if self.max_risk_per_trade_pct > self.max_daily_drawdown_pct:
+            raise ValueError("max_risk_per_trade_pct cannot exceed max_daily_drawdown_pct")
+        return self
+
+
+class RoleModelConfig(BaseModel):
+    backend: Literal["codex_cli", "claude_sdk", "litellm"] = "codex_cli"
+    model: str = "gpt-5.2"
+    reasoning_effort: Literal["low", "medium", "high"] | None = None
+    timeout_seconds: float = Field(default=90.0, gt=5.0)
+
+
+class FallbackLLMConfig(RoleModelConfig):
+    backend: Literal["codex_cli", "claude_sdk", "litellm"] = "litellm"
+    model: str = "gemini/gemini-2.5-flash"
+    daily_budget_inr: float = Field(default=50.0, ge=0.0)
+
+
+class LLMConfig(BaseModel):
+    screener: RoleModelConfig = Field(default_factory=RoleModelConfig)
+    trader: RoleModelConfig = Field(default_factory=RoleModelConfig)
+    devils_advocate: RoleModelConfig = Field(default_factory=RoleModelConfig)
+    fallback: FallbackLLMConfig = Field(default_factory=FallbackLLMConfig)
+    enable_fallback: bool = True
+
+
+class ChartsConfig(BaseModel):
+    output_dir: str = "data/charts"
+    style: str = "nightclouds"
+    lookback_15m: int = Field(default=60, ge=10)
+    lookback_5m: int = Field(default=75, ge=10)
+    level_visibility_pct: float = Field(default=2.5, gt=0.1, le=20.0)
+
+
+class StorageConfig(BaseModel):
+    recordings_dir: str = "data/recordings"
+    sqlite_path: str = "data/state.db"
+    events_path: str = "config/events.yaml"
+
+
+class RuntimeConfig(BaseModel):
+    # "rules": deterministic multi-regime playbook (backtested); "ai": LLM debate graph
+    decision_engine: Literal["ai", "rules"] = "ai"
+    rules_symbols: list[str] = Field(default_factory=lambda: ["NIFTY", "BANKNIFTY"])
+    rules_strategies: list[str] | None = None  # None = playbook defaults
+    enable_final_synthesis: bool = True
+    bypass_screener: bool = False
+    enable_live_context: bool = True
+    enable_event_wakeups: bool = True
+    auto_track_advisories: bool = True
+    premarket_ping_ist: str = "08:55"
+    feed_disconnect_alert_seconds: int = Field(default=30, ge=5, le=300)
+
+
+class TelegramConfig(BaseModel):
+    enabled: bool = False
+    bot_token_env: str = "TELEGRAM_BOT_TOKEN"
+    chat_id_env: str = "TELEGRAM_CHAT_ID"
+
+
+class ExecutionConfig(BaseModel):
+    market_protection_pct: float = Field(default=1.5, ge=0.5, le=5.0)
+    default_tick_size: float = Field(default=0.05, gt=0.0)
+    product: Literal["MIS"] = "MIS"
+
+
+class AppConfig(BaseModel):
+    upstox: UpstoxConfig = Field(default_factory=UpstoxConfig)
+    collateral: CollateralConfig = Field(default_factory=CollateralConfig)
+    liquidity: LiquidityConfig = Field(default_factory=LiquidityConfig)
+    expiry: ExpiryConfig = Field(default_factory=ExpiryConfig)
+    scanner: ScannerConfig = Field(default_factory=ScannerConfig)
+    risk: RiskConfig = Field(default_factory=RiskConfig)
+    execution: ExecutionConfig = Field(default_factory=ExecutionConfig)
+    llm: LLMConfig = Field(default_factory=LLMConfig)
+    charts: ChartsConfig = Field(default_factory=ChartsConfig)
+    storage: StorageConfig = Field(default_factory=StorageConfig)
+    runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
+    telegram: TelegramConfig = Field(default_factory=TelegramConfig)
+
+
+def load_config(path: Path | str = "config/settings.yaml") -> AppConfig:
+    """Load and validate application configuration from a YAML file."""
+    cfg_path = Path(path)
+    if not cfg_path.exists():
+        raise FileNotFoundError(f"Configuration file not found: {cfg_path}")
+    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    return AppConfig.model_validate(raw)
