@@ -118,3 +118,35 @@ def test_daily_market_runs_through_engine(tmp_path):
         "TIME_MAX_HOLD",
         "END_OF_TEST",
     }
+
+
+def test_read_old_day_derives_spot_and_lot(tmp_path):
+    import zipfile
+
+    from ai_automator.data.nse_bhavcopy import read_old_day
+
+    hdr = (
+        "INSTRUMENT,SYMBOL,EXPIRY_DT,STRIKE_PR,OPTION_TYP,OPEN,HIGH,LOW,CLOSE,SETTLE_PR,"
+        "CONTRACTS,VAL_INLAKH,OPEN_INT,CHG_IN_OI,TIMESTAMP,"
+    )
+    spot, lot, t = 8000.0, 75, 7 / 365
+    rows = [hdr]
+    # futures: turnover (lakh) = contracts * lot * price / 1e5
+    rows.append(
+        "FUTIDX,NIFTY,08-Jun-16,0,XX,8010,8030,7990,8010,8010,1000,"
+        f"{1000 * lot * 8010 / 1e5},1,0,01-JUN-2016,"
+    )
+    for k in range(7800, 8250, 50):
+        c = max(0.05, round(bs_price(spot, k, t, 0.15, True), 2))
+        p = max(0.05, round(bs_price(spot, k, t, 0.15, False), 2))
+        for ot, px in (("CE", c), ("PE", p)):
+            rows.append(
+                f"OPTIDX,NIFTY,08-Jun-16,{k},{ot},{px},{px},{px},{px},{px},10,1,100,0,01-JUN-2016,"
+            )
+    path = tmp_path / "fo_old.csv.zip"
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("fo.csv", "\n".join(rows) + "\n")
+    df = read_old_day(path, {"NIFTY"}, 0.15, 3)
+    assert set(df["inst"]) == {"IDF", "IDO"} and (df["lot_size"] == lot).all()
+    assert df["underlying"].iloc[0] == pytest.approx(spot, rel=0.002)  # parity, 2-digit years
+    assert str(df["expiry"].iloc[0]) == "2016-06-08"

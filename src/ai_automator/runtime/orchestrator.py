@@ -303,10 +303,15 @@ class TradingEngineOrchestrator:
     @staticmethod
     def _exit_plan_text(intent) -> str:
         if intent.holding == "swing" and intent.premium_target_pct is not None:
+            when = (
+                "at the open on expiry day"
+                if intent.exit_days_before_expiry <= 0
+                else f"at 15:00, {intent.exit_days_before_expiry} day(s) before expiry"
+            )
             return (
                 f"Book at {intent.premium_target_pct:.0%} of credit, or exit if spot crosses a "
                 f"short strike / loss hits {intent.premium_stop_mult}x credit; otherwise flatten "
-                "at the open on expiry day."
+                f"{when} (max hold {intent.max_hold_days} sessions)."
             )
         if intent.holding == "swing":
             return (
@@ -387,6 +392,8 @@ class TradingEngineOrchestrator:
                 strategy=it.strategy,
                 expiry=plan.legs[0].expiry.isoformat() if plan.legs else None,
                 exit_plan=self._exit_plan_text(it),
+                max_hold_days=it.max_hold_days if it.holding == "swing" else None,
+                exit_days_before_expiry=it.exit_days_before_expiry,
             )
             await self.notifier.send_strategy_advisory(advisory)
             self.advisory_tracker.record_advisory(
@@ -527,8 +534,7 @@ class TradingEngineOrchestrator:
             briefs_by_sym.update(toolbox.discovered_briefs)
 
         spot_prices = {
-            sym: round(b.structure.spot_price, 2)
-            for sym, b in list(briefs_by_sym.items())[:8]
+            sym: round(b.structure.spot_price, 2) for sym, b in list(briefs_by_sym.items())[:8]
         }
         regime = decision.screener.market_regime.value
 
@@ -622,8 +628,7 @@ class TradingEngineOrchestrator:
 
             lot_size = plan.legs[0].lot_size if plan.legs else 0
             legs_summary = [
-                f"{leg.side.value} {leg.symbol} @ {leg.reference_price:.2f}"
-                for leg in plan.legs
+                f"{leg.side.value} {leg.symbol} @ {leg.reference_price:.2f}" for leg in plan.legs
             ]
             if verdict.approved:
                 advisory = StrategyAdvisory(

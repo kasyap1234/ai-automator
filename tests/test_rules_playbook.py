@@ -327,3 +327,137 @@ def test_positional_premium_and_directional_books_coexist() -> None:
     assert gate.evaluate_entry(trend, acct, state, [premium_open], late).approved
     second_premium = plan.model_copy(update={"product": "NRML", "book": "premium"})
     assert not gate.evaluate_entry(second_premium, acct, state, [premium_open], late).approved
+
+
+def test_swing_trend_uses_later_expiry_and_ensemble_books() -> None:
+    from ai_automator.strategies.playbook import book_of
+
+    ctx = _ctx(minutes_since_open=335, d_high20=24_050.0, d_low20=23_500.0, d_atr=200.0, dte=4)
+    ((intent, _),) = generate_intents(ctx, DayMemory(), ONLY("SWING_TREND"))
+    assert intent.min_expiry_dte == 10 and intent.target == pytest.approx(24_200.0 + 3 * 200.0)
+    chain = pd.concat([_chain(expiry="2026-11-30"), _chain(expiry="2026-12-08")])
+    plan = build_plan_from_intent(intent, chain, pd.Timestamp(NOW))
+    assert plan is not None and {leg.expiry for leg in plan.legs} == {date(2026, 12, 8)}
+    # ensemble members get their own directional books so they can stack on one index
+    assert {book_of(n) for n in ("SWING_TREND", "SWING_TREND_10", "SWING_TREND_55")} == {
+        "directional",
+        "directional10",
+        "directional55",
+    }
+
+
+def test_premium_event_block_only_hits_positional_credit() -> None:
+    late = NOW.replace(hour=15, minute=15)
+    ev = [EventWindow(when=late + timedelta(hours=19), scope="MACRO", severity="HIGH")]
+    p = replace(PlaybookParams(), premium_event_block_days=1)
+    ctx = _ctx(
+        now=late, minutes_since_open=360, dte=3, d_high20=24_050.0, d_low20=23_500.0, d_atr=200.0
+    )
+    ((credit, _),) = generate_intents(ctx, DayMemory(), replace(p, enabled=("SWING_CREDIT",)))
+    assert any(v.startswith("C1b") for v in checklist_violations(credit, ctx, DayMemory(), ev, p))
+    ((trend, _),) = generate_intents(ctx, DayMemory(), replace(p, enabled=("SWING_TREND",)))
+    assert checklist_violations(trend, ctx, DayMemory(), ev, p) == []
+    off = PlaybookParams()  # default off: the 2.4y test showed no benefit
+    assert checklist_violations(credit, ctx, DayMemory(), ev, off) == []
+
+
+def test_tracker_positional_trend_close_only_stop_and_max_hold(tmp_path) -> None:
+    tracker = AdvisoryTracker(tmp_path / "t.db")
+
+    def adv(day: int, low: float) -> StrategyAdvisory:
+        return StrategyAdvisory(
+            timestamp=datetime(2026, 11, day, 15, 15, tzinfo=IST),
+            regime="SWING_TREND",
+            underlying="NIFTY",
+            should_trade=True,
+            verdict_label="TAKE_TRADE",
+            action="DEBIT_SPREAD",
+            direction="BULLISH",
+            approved_lots=1,
+            invalidation_low=low,
+            target_price=25_000.0,
+            product="NRML",
+            strategy="SWING_TREND",
+            expiry="2026-12-08",
+            max_hold_days=5,
+            exit_days_before_expiry=1,
+        )
+
+    tracker.record_advisory(adv(23, 24_000.0), entry_spot=24_200.0)
+    # an intraday wick through the stop is ignored; the 15:15 close below it exits
+    assert (
+        tracker.evaluate_live_alerts({"NIFTY": 23_950.0}, datetime(2026, 11, 24, 11, 0, tzinfo=IST))
+        == []
+    )
+    alerts = tracker.evaluate_live_alerts(
+        {"NIFTY": 23_950.0}, datetime(2026, 11, 24, 15, 16, tzinfo=IST)
+    )
+    assert [a.title.split(":")[0] for a in alerts] == ["EXIT ALERT"]
+    # no partial/breakeven trail alert on positional trades; time exit after 5 sessions
+    tracker.record_advisory(adv(24, 23_000.0), entry_spot=24_200.0)
+    assert (
+        tracker.evaluate_live_alerts({"NIFTY": 24_700.0}, datetime(2026, 11, 27, 15, 5, tzinfo=IST))
+        == []
+    )
+    alerts = tracker.evaluate_live_alerts(
+        {"NIFTY": 24_400.0}, datetime(2026, 12, 1, 15, 5, tzinfo=IST)
+    )
+    assert [a.title.split(":")[0] for a in alerts] == ["POSITIONAL TIME EXIT"]
+    assert "Max hold" in alerts[0].body
+
+
+def test_regime_classifier_from_prior_daily_bars() -> None:
+    from ai_automator.strategies.features import daily_regime_features
+
+    idx = pd.bdate_range("2025-01-01", periods=300)
+    rng = np.random.default_rng(0)
+    trend = pd.DataFrame({"close": 20_000 * np.exp(np.cumsum(np.full(300, 0.004)))}, index=idx)
+    chop = pd.DataFrame(
+        {"close": 20_000 * np.exp(np.cumsum(rng.normal(0, 0.006, 300)) * 0.2)}, index=idx
+    )
+    f_up = daily_regime_features(trend)
+    assert f_up["er20"] > 0.9
+    assert _ctx(**f_up, spot=float(trend["close"].iloc[-1]) * 1.01).regime == "TREND_UP"
+    f_chop = daily_regime_features(chop)
+    ctx = _ctx(**{**f_chop, "hv_pctile": 0.5})
+    assert ctx.regime == ("RANGE" if f_chop["er20"] < 0.3 else ctx.regime)
+    assert _ctx(**{**f_chop, "hv_pctile": 0.95}).regime == "HIGH_VOL"
+    assert _ctx().regime == "UNKNOWN"  # no daily history -> no regime trades
+
+
+def test_regime_premium_strategies_and_weights() -> None:
+    late = NOW.replace(hour=15, minute=15)
+    exps = (date(2026, 12, 1), date(2026, 12, 8), date(2026, 12, 29))
+    rng = dict(er20=0.1, sma50=24_000.0, hv20=12.0, hv_pctile=0.5)
+    base = dict(now=late, minutes_since_open=360, expiries=exps, d_atr=200.0)
+    ((condor, _),) = generate_intents(_ctx(**base, **rng), DayMemory(), ONLY("MONTHLY_CONDOR"))
+    assert condor.structure == "iron_condor" and condor.min_expiry_dte == 33
+    assert condor.exit_days_before_expiry == 7 and condor.book == "premium_m"
+    assert condor.short_put < 24_200 < condor.short_call
+    # not in a trend regime
+    trending = {**rng, "er20": 0.5}
+    assert generate_intents(_ctx(**base, **trending), DayMemory(), ONLY("MONTHLY_CONDOR")) == []
+    # PANIC_PUT: high vol, below SMA50, green close -> bull put spread
+    panic = dict(er20=0.4, sma50=25_000.0, hv20=30.0, hv_pctile=0.9)
+    ((put, _),) = generate_intents(
+        _ctx(**base, **panic, day_open=24_100.0), DayMemory(), ONLY("PANIC_PUT")
+    )
+    assert put.direction == PositionDirection.BULLISH and put.short_call is None
+    assert put.short_put < 24_200 and put.book == "premium_v"
+    red_day = _ctx(**base, **panic, day_open=24_300.0)
+    assert generate_intents(red_day, DayMemory(), ONLY("PANIC_PUT")) == []
+    # default weights: positional trend runs at a quarter of full risk
+    p = replace(PlaybookParams(), enabled=("SWING_TREND",))
+    trend_ctx = _ctx(minutes_since_open=335, d_high20=24_050.0, d_low20=23_500.0, d_atr=200.0)
+    ((st, _),) = generate_intents(trend_ctx, DayMemory(), p)
+    assert st.size_scale == pytest.approx(0.25)
+
+
+def test_live_engine_fetches_monthly_expiry_near_close() -> None:
+    from ai_automator.strategies.live_engine import RulesDecisionEngine
+
+    exps = [date(2026, 11, 27), date(2026, 12, 1), date(2026, 12, 8), date(2026, 12, 29)]
+    morning = NOW.replace(hour=10, minute=0)
+    assert RulesDecisionEngine._expiries_to_fetch(exps, morning) == exps[:2]
+    late = NOW.replace(hour=15, minute=0)
+    assert RulesDecisionEngine._expiries_to_fetch(exps, late) == exps  # + >=7d and >=25d

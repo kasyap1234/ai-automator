@@ -7,6 +7,7 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from pydantic import BaseModel
 
 from ai_automator.interfaces.telegram import StrategyAdvisory
@@ -37,6 +38,8 @@ class TrackedAdvisory(BaseModel):
     product: str = "MIS"
     strategy: str = ""
     expiry: date | None = None
+    max_hold_days: int | None = None
+    exit_days_before_expiry: int = 0
 
 
 class AdvisoryAlert(BaseModel):
@@ -94,6 +97,8 @@ class AdvisoryTracker:
                 ("product", "TEXT NOT NULL DEFAULT 'MIS'"),
                 ("strategy", "TEXT NOT NULL DEFAULT ''"),
                 ("expiry", "TEXT"),
+                ("max_hold_days", "INTEGER"),
+                ("exit_days_before_expiry", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 if name not in cols:
                     conn.execute(f"ALTER TABLE tracked_advisories ADD COLUMN {name} {ddl}")
@@ -115,8 +120,8 @@ class AdvisoryTracker:
                     trading_date, created_at, underlying, regime, action, direction,
                     verdict_label, entry_spot, invalidation_low, invalidation_high,
                     target_price, approved_lots, position_size_scale, user_took, status,
-                    product, strategy, expiry
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    product, strategy, expiry, max_hold_days, exit_days_before_expiry
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     advisory.timestamp.date().isoformat(),
@@ -137,6 +142,8 @@ class AdvisoryTracker:
                     advisory.product,
                     advisory.strategy,
                     advisory.expiry,
+                    advisory.max_hold_days,
+                    advisory.exit_days_before_expiry,
                 ),
             )
             return int(cur.lastrowid or 0)
@@ -221,6 +228,8 @@ class AdvisoryTracker:
             product=str(r["product"] or "MIS"),
             strategy=str(r["strategy"] or ""),
             expiry=date.fromisoformat(r["expiry"]) if r["expiry"] else None,
+            max_hold_days=r["max_hold_days"],
+            exit_days_before_expiry=int(r["exit_days_before_expiry"] or 0),
         )
 
     @staticmethod
@@ -265,9 +274,20 @@ class AdvisoryTracker:
             positional = adv.product == "NRML"
             # positional book: flatten at the open on expiry day (backtest: keeping the last
             # overnight's theta beat exiting the session before; avoids expiry-day gamma)
-            swing_time_exit = (
-                positional and adv.expiry is not None and now_ist.date() >= adv.expiry
-            )
+            # same time exits as the backtest: expiry-day open (backstop), N days before expiry
+            # at 15:00, or max-hold sessions reached at 15:00
+            today = now_ist.date()
+            time_note = ""
+            if positional and adv.expiry is not None and today >= adv.expiry:
+                time_note = f"Expiry day `{adv.expiry}`"
+            elif positional and now_t >= time(15, 0):
+                days_left = (adv.expiry - today).days if adv.expiry is not None else None
+                held = int(np.busday_count(adv.trading_date, today))
+                if days_left is not None and days_left <= adv.exit_days_before_expiry:
+                    time_note = f"{days_left} day(s) to expiry `{adv.expiry}`"
+                elif adv.max_hold_days and held >= adv.max_hold_days:
+                    time_note = f"Max hold reached ({held} sessions)"
+            swing_time_exit = bool(time_note)
 
             hit_sl = False
             hit_target = False
@@ -303,6 +323,12 @@ class AdvisoryTracker:
                 ):
                     hit_sl = True
 
+            if positional:
+                # match the backtest: no partial/breakeven trail on positional trades, and
+                # SWING_TREND* stops are judged only on the 15:15 close (intraday wicks ignored)
+                hit_trail = False
+                if adv.strategy.startswith("SWING_TREND") and now_t < time(15, 15):
+                    hit_sl = False
             if hit_sl:
                 est_r = self._compute_r_multiple(adv, spot)
                 if adv.trail_alert_sent:
@@ -380,7 +406,7 @@ class AdvisoryTracker:
                         underlying=adv.underlying,
                         title=f"POSITIONAL TIME EXIT: {adv.underlying}",
                         body=(
-                            f"Expiry day `{adv.expiry}`. Close the positional "
+                            f"{time_note}. Close the positional "
                             f"`{adv.action}` now. Spot `{spot:.2f}` | Est: `{est_r:+.2f}R`."
                         ),
                         urgent=True,

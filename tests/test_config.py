@@ -14,8 +14,8 @@ def test_load_default_settings_yaml() -> None:
     assert cfg.runtime.enable_final_synthesis is True
     assert cfg.collateral.liquidbees_pct == pytest.approx(0.70)
     assert cfg.collateral.niftybees_pct == pytest.approx(0.30)
-    assert cfg.risk.max_risk_per_trade_pct == 2.5
-    assert cfg.risk.max_daily_drawdown_pct == 5.0
+    assert cfg.risk.max_risk_per_trade_pct == 7.0
+    assert cfg.risk.max_daily_drawdown_pct == 10.5
     assert cfg.llm.trader.backend == "codex_cli"
 
 

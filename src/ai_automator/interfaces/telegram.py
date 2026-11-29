@@ -46,6 +46,8 @@ class StrategyAdvisory(BaseModel):
     strategy: str = ""  # rules-playbook strategy name (empty for AI advisories)
     expiry: str | None = None  # ISO date of the option legs
     exit_plan: str = ""
+    max_hold_days: int | None = None  # positional time exit (sessions since entry)
+    exit_days_before_expiry: int = 0  # positional: flatten at 15:00 this many days before expiry
 
 
 def format_strategy_advisory(advisory: StrategyAdvisory) -> str:

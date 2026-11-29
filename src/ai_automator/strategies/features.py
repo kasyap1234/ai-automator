@@ -45,6 +45,36 @@ def _trend(close: float, ema: float, buffer: float) -> int:
     return 0
 
 
+def daily_regime_features(prior_d: pd.DataFrame) -> dict:
+    """Regime inputs from PRIOR daily bars only (no lookahead).
+
+    er20: 20-session efficiency ratio |net move| / sum|daily moves| (1 = straight line).
+    sma50: 50-session mean close. hv20: annualised 20-session close-to-close vol (%).
+    hv_pctile: where today's hv20 sits within its own last 252 sessions (0..1).
+    """
+    out: dict = {"er20": None, "sma50": None, "hv20": None, "hv_pctile": None}
+    c = prior_d["close"] if not prior_d.empty else pd.Series(dtype=float)
+    if len(c) >= 21:
+        path = c.diff().abs().tail(20).sum()
+        out["er20"] = float(abs(c.iloc[-1] - c.iloc[-21]) / path) if path > 0 else 0.0
+    if len(c) >= 50:
+        out["sma50"] = float(c.tail(50).mean())
+    if len(c) >= 21:
+        lr = np.log(c).diff()
+        hv = lr.rolling(20).std() * np.sqrt(252) * 100.0
+        out["hv20"] = float(hv.iloc[-1])
+        hist = hv.dropna().tail(252)
+        if len(hist) >= 120:
+            cur = hist.iloc[-1]  # mid-rank so ties (e.g. flat vol) sit at 0.5, not 1.0
+            out["hv_pctile"] = float((hist < cur).mean() + 0.5 * (hist == cur).mean())
+    return out
+
+
+# Regime thresholds are fixed round numbers chosen up front (not fitted):
+REGIME_HIGH_VOL_PCTILE = 0.8  # top fifth of the last year's realised vol
+REGIME_TREND_ER = 0.3  # efficiency ratio above which the last month counts as trending
+
+
 @dataclass(frozen=True)
 class MarketContext:
     symbol: str
@@ -83,9 +113,34 @@ class MarketContext:
     d_low10: float | None = None
     d_high5: float | None = None
     d_low5: float | None = None
+    d_high55: float | None = None
+    d_low55: float | None = None
     is_index: bool = True
     day_change_pct: float = 0.0  # spot vs previous close
     rs_vs_index: float | None = None  # day_change_pct minus the benchmark's (stocks)
+    er20: float | None = None
+    sma50: float | None = None
+    hv20: float | None = None
+    hv_pctile: float | None = None
+    expiries: tuple = ()  # option expiries listed after today (ascending)
+
+    @property
+    def regime(self) -> str:
+        """HIGH_VOL | TREND_UP | TREND_DOWN | RANGE | UNKNOWN, from prior daily bars only."""
+        if self.er20 is None or self.sma50 is None:
+            return "UNKNOWN"
+        if self.hv_pctile is not None and self.hv_pctile >= REGIME_HIGH_VOL_PCTILE:
+            return "HIGH_VOL"
+        if self.er20 >= REGIME_TREND_ER:
+            return "TREND_UP" if self.spot > self.sma50 else "TREND_DOWN"
+        return "RANGE"
+
+    def expiry_with_dte(self, lo: int, hi: int) -> date | None:
+        today = self.now.date() if hasattr(self.now, "date") else self.now
+        for e in self.expiries:
+            if lo <= (e - today).days <= hi:
+                return e
+        return None
 
     @property
     def vol_ratio(self) -> float:
@@ -169,10 +224,12 @@ def build_context(
     dte = None
     expiry = None
     step = 50.0
+    exps_all: tuple = ()
     if chain is not None and not chain.empty:
         exps = sorted(
             e for e in chain["expiry"].unique() if date.fromisoformat(str(e)[:10]) > today
         )
+        exps_all = tuple(date.fromisoformat(str(e)[:10]) for e in exps)
         if exps:
             exp = exps[0]
             expiry = date.fromisoformat(str(exp)[:10])
@@ -198,6 +255,8 @@ def build_context(
     d_low10 = float(prior_d["low"].tail(10).min()) if len(prior_d) >= 10 else None
     d_high5 = float(prior_d["high"].tail(5).max()) if len(prior_d) >= 5 else None
     d_low5 = float(prior_d["low"].tail(5).min()) if len(prior_d) >= 5 else None
+    d_high55 = float(prior_d["high"].tail(55).max()) if len(prior_d) >= 55 else None
+    d_low55 = float(prior_d["low"].tail(55).min()) if len(prior_d) >= 55 else None
     day_chg = (spot - prev_close) / prev_close * 100.0 if prev_close else 0.0
     rs = (
         day_chg - benchmark_change_pct
@@ -242,7 +301,11 @@ def build_context(
         d_low10=d_low10,
         d_high5=d_high5,
         d_low5=d_low5,
+        d_high55=d_high55,
+        d_low55=d_low55,
         is_index=is_index,
         day_change_pct=day_chg,
         rs_vs_index=rs,
+        expiries=exps_all,
+        **daily_regime_features(prior_d),
     )

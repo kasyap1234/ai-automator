@@ -108,7 +108,7 @@ class RulesDecisionEngine:
         self, symbol: str, now: datetime, benchmark: float | None = None
     ) -> tuple[MarketContext | None, pd.DataFrame]:
         frames = {}
-        for tf, limit in (("5m", 400), ("15m", 400), ("1h", 200), ("1d", 60)):
+        for tf, limit in (("5m", 400), ("15m", 400), ("1h", 200), ("1d", 300)):
             df = await self.provider.get_candles(symbol, tf, limit=limit, as_of=now)
             frames[tf] = _closed_only(df, tf, now) if not df.empty else df
         expiries = [
@@ -117,7 +117,7 @@ class RulesDecisionEngine:
             if e > now.date()
         ]
         snaps = []
-        for exp in sorted(expiries)[:2]:
+        for exp in self._expiries_to_fetch(sorted(expiries), now):
             snap = await self.provider.get_option_chain(symbol, exp, as_of=now)
             if snap is not None:
                 snaps.append(snap)
@@ -135,6 +135,18 @@ class RulesDecisionEngine:
             benchmark_change_pct=None if is_index else benchmark,
         )
         return ctx, chain
+
+    @staticmethod
+    def _expiries_to_fetch(expiries: list[date], now: datetime) -> list[date]:
+        """Nearest two always; near the close also the first >=7d and >=25d expiries, which the
+        positional regime strategies (PANIC_PUT, MONTHLY_CONDOR) trade."""
+        picks = list(expiries[:2])
+        if now.hour * 60 + now.minute >= 14 * 60 + 30:
+            for lo in (7, 25):
+                nxt = next((e for e in expiries if (e - now.date()).days >= lo), None)
+                if nxt is not None and nxt not in picks:
+                    picks.append(nxt)
+        return sorted(picks)
 
     async def propose(self, now: datetime, symbols: list[str]) -> list[RulesProposal]:
         self._roll_day(now)

@@ -199,7 +199,7 @@ class PlaybookMarket:
             self.closed(sym, "5m", now, 400),
             self.closed(sym, "15m", now, 400),
             self.closed(sym, "1h", now, 200),
-            self.closed(sym, "1d", now, 60),
+            self.closed(sym, "1d", now, 300),
             chain,
             is_index=is_index,
             benchmark_change_pct=None if is_index else self.day_change_pct("NIFTY", now),
@@ -300,6 +300,12 @@ def build_plan_from_intent(
     """Map a playbook intent to concrete legs on a chain snapshot."""
     today = fill_time.date()
     exps = sorted(e for e in chain["expiry"].unique() if date.fromisoformat(str(e)[:10]) > today)
+    if intent.min_expiry_dte > 0:
+        exps = [
+            e
+            for e in exps
+            if (date.fromisoformat(str(e)[:10]) - today).days >= intent.min_expiry_dte
+        ]
     if not exps:
         return None
     exp = exps[0]
@@ -517,6 +523,12 @@ def _exit_reason(
             or (o.stop_high is not None and spot >= o.stop_high)
         ):
             return "STOP"
+    if judge_underlying and it.trail_atr is not None:
+        # ratchet the close-judged stop behind spot (after the stop check above)
+        if d == PositionDirection.BULLISH and o.stop_low is not None:
+            o.stop_low = max(o.stop_low, spot - it.trail_atr)
+        elif d == PositionDirection.BEARISH and o.stop_high is not None:
+            o.stop_high = min(o.stop_high, spot + it.trail_atr)
     if it.premium_target_pct is not None and o.net_entry < 0:
         snap = mkt.snapshot_at_or_before(it.underlying, now)
         val = _mark_cost_to_close(mkt, o, snap) if snap is not None else None

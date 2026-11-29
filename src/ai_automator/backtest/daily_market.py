@@ -31,7 +31,14 @@ import numpy as np
 import pandas as pd
 
 from ai_automator.backtest.engine import INDEX_SYMBOLS
-from ai_automator.strategies.features import MarketContext, _atr, _ema, _trend, infer_strike_step
+from ai_automator.strategies.features import (
+    MarketContext,
+    _atr,
+    _ema,
+    _trend,
+    daily_regime_features,
+    infer_strike_step,
+)
 
 IST = "Asia/Kolkata"
 OPEN_T = (9, 15)
@@ -389,7 +396,13 @@ class DailyMarket:
             d_low10=float(prior["low"].tail(10).min()),
             d_high5=float(prior["high"].tail(5).max()),
             d_low5=float(prior["low"].tail(5).min()),
+            d_high55=float(prior["high"].tail(55).max()) if len(prior) >= 55 else None,
+            d_low55=float(prior["low"].tail(55).min()) if len(prior) >= 55 else None,
             is_index=is_index,
             day_change_pct=day_chg,
             rs_vs_index=(day_chg - bench) if bench is not None else None,
+            expiries=tuple(
+                sorted(date.fromisoformat(e) for e in chain["expiry"].unique() if e > d.isoformat())
+            ),
+            **daily_regime_features(prior.tail(300)),
         )

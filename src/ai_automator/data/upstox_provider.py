@@ -38,7 +38,7 @@ _CANDLE_TF_MAP: dict[str, tuple[str, int, int]] = {
     "5m": ("minutes", 5, 7),
     "15m": ("minutes", 15, 10),
     "1h": ("hours", 1, 30),
-    "1d": ("days", 1, 180),
+    "1d": ("days", 1, 480),  # ~320 sessions: regime vol percentile needs a year of history
 }
 
 _CACHE_TTL_SECONDS = 12 * 3600
