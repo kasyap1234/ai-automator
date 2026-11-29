@@ -33,7 +33,7 @@ from ai_automator.runtime.advisory_tracker import AdvisoryAlert, AdvisoryTracker
 from ai_automator.runtime.watchdog import FeedWatchdog
 from ai_automator.scanner.engine import FnOScannerEngine
 from ai_automator.strategies.live_engine import RulesDecisionEngine, events_from_calendar
-from ai_automator.strategies.playbook import PlaybookParams
+from ai_automator.strategies.playbook import PlaybookParams, book_of
 
 INDEX_SYMBOLS = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"}
 
@@ -293,6 +293,7 @@ class TradingEngineOrchestrator:
                         margin_used_inr=0.0,
                         opened_at=a.created_at,
                         product="NRML" if a.product == "NRML" else "MIS",
+                        book=book_of(a.strategy) if a.strategy else "",
                     )
                 )
             except ValueError:
@@ -331,7 +332,10 @@ class TradingEngineOrchestrator:
         for rp in proposals:
             it = rp.intent
             product = "NRML" if it.holding == "swing" else "MIS"
-            if any(p.underlying == it.underlying and p.product == product for p in positions):
+            if any(
+                p.underlying == it.underlying and p.product == product and p.book == it.book
+                for p in positions
+            ):
                 continue
             if rp.violations:
                 notes.append(f"{it.underlying} {it.strategy} blocked: {'; '.join(rp.violations)}")

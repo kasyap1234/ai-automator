@@ -289,3 +289,35 @@ def test_tracker_carries_positional_overnight_and_exits_on_expiry_day(tmp_path) 
     exp_day = datetime(2026, 11, 30, 9, 20, tzinfo=IST)
     alerts = tracker.evaluate_live_alerts({"NIFTY": 24_220.0}, exp_day)
     assert [a.title.split(":")[0] for a in alerts] == ["POSITIONAL TIME EXIT"]
+
+
+def test_positional_premium_and_directional_books_coexist() -> None:
+    ((debit, _),) = generate_intents(_ctx(), DayMemory(), ONLY("TREND_ORB"))
+    plan = build_plan_from_intent(debit, _chain(), pd.Timestamp(NOW))
+    late = NOW.replace(hour=14, minute=50)
+    acct = AccountMarginSnapshot(
+        timestamp=late,
+        cash_balance_inr=500_000,
+        liquidbees_value_inr=350_000,
+        niftybees_value_inr=150_000,
+    )
+    state = DailyRiskState(trading_date=late.date())
+    premium_open = ActivePosition(
+        position_id="P",
+        plan_id="P",
+        underlying="NIFTY",
+        is_index=True,
+        action=TradeAction.IRON_CONDOR,
+        direction=PositionDirection.NEUTRAL,
+        lots=1,
+        max_loss_cap_inr=1.0,
+        margin_used_inr=0.0,
+        opened_at=late,
+        product="NRML",
+        book="premium",
+    )
+    gate = _gate()
+    trend = plan.model_copy(update={"product": "NRML", "book": "directional"})
+    assert gate.evaluate_entry(trend, acct, state, [premium_open], late).approved
+    second_premium = plan.model_copy(update={"product": "NRML", "book": "premium"})
+    assert not gate.evaluate_entry(second_premium, acct, state, [premium_open], late).approved

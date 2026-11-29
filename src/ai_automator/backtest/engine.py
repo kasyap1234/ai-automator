@@ -50,7 +50,24 @@ class PlaybookMarket:
     def __init__(self, recording_dir: Path | str, symbols: list[str] | None = None) -> None:
         root = Path(recording_dir)
         candles = pd.read_parquet(root / "candles.parquet")
-        chains = pd.read_parquet(root / "option_chains.parquet")
+        chains = pd.read_parquet(
+            root / "option_chains.parquet",
+            columns=[
+                "underlying",
+                "timestamp",
+                "expiry",
+                "contract_symbol",
+                "strike",
+                "option_type",
+                "ltp",
+                "bid",
+                "ask",
+                "oi",
+                "iv",
+                "spot_price",
+                "lot_size",
+            ],
+        )
         if symbols:
             candles = candles[candles["symbol"].isin(symbols)]
             chains = chains[chains["underlying"].isin(symbols)]
@@ -74,18 +91,34 @@ class PlaybookMarket:
         chains["snap"] = chains["timestamp"] + shift
         self.snapshot_shift = shift
         chains = chains.sort_values(["underlying", "snap", "expiry", "option_type", "strike"])
-        self.chain: dict[tuple[str, pd.Timestamp], pd.DataFrame] = {
-            k: g for k, g in chains.groupby(["underlying", "snap"], sort=False)
-        }
+        chains = chains.reset_index(drop=True)
+        self._chains = chains
+        # (underlying, snapshot) -> row slice into one sorted frame (no per-snapshot copies)
+        keys = (
+            chains["underlying"].astype(str)
+            + "|"
+            + chains["snap"].dt.as_unit("ns").astype("int64").astype(str)
+        )
+        change = keys.ne(keys.shift()).to_numpy()
+        starts = np.flatnonzero(change)
+        ends = np.append(starts[1:], len(chains))
+        self._slices: dict[tuple[str, int], tuple[int, int]] = {}
+        snaps_by_sym: dict[str, list[int]] = {}
+        unders = chains["underlying"].to_numpy()
+        snap_ns = chains["snap"].dt.as_unit("ns").astype("int64").to_numpy()
+        for a, b in zip(starts, ends, strict=True):
+            key = (str(unders[a]), int(snap_ns[a]))
+            self._slices[key] = (int(a), int(b))
+            snaps_by_sym.setdefault(key[0], []).append(key[1])
         self.snaps: dict[str, np.ndarray] = {
-            s: np.array(sorted(t.value for (u, t) in self.chain if u == s), dtype=np.int64)
-            for s in self.symbols
+            s_: np.array(sorted(v), dtype=np.int64) for s_, v in snaps_by_sym.items()
         }
-        self.quote: dict[tuple[str, pd.Timestamp], tuple[float, float, float]] = {
+        # keyed by (contract, snapshot epoch-ns): int keys keep a 24-symbol book in memory
+        self.quote: dict[tuple[str, int], tuple[float, float, float]] = {
             (cs, t): (b, a, lt)
             for cs, t, b, a, lt in zip(
                 chains["contract_symbol"].tolist(),
-                list(chains["snap"]),
+                chains["snap"].dt.as_unit("ns").astype("int64").tolist(),
                 chains["bid"].tolist(),
                 chains["ask"].tolist(),
                 chains["ltp"].tolist(),
@@ -95,7 +128,7 @@ class PlaybookMarket:
         self.lot_size = {
             s: int(chains.loc[chains["underlying"] == s, "lot_size"].iloc[0]) for s in self.symbols
         }
-        days = sorted({t.date() for (_, t) in self.chain})
+        days = sorted(set(chains["snap"].dt.date))
         self.trading_days: list[date] = days
 
     @staticmethod
@@ -116,6 +149,10 @@ class PlaybookMarket:
         if len(j) >= 3 and ((j.iloc[:, 0] - j.iloc[:, 1]).abs() <= 0.01).mean() >= 0.9:
             return pd.Timedelta(interval)
         return pd.Timedelta(0)
+
+    def chain_at(self, sym: str, snap: pd.Timestamp) -> pd.DataFrame | None:
+        sl = self._slices.get((sym, snap.value))
+        return None if sl is None else self._chains.iloc[sl[0] : sl[1]]
 
     def closed(self, sym: str, tf: str, now: pd.Timestamp, tail: int | None = None) -> pd.DataFrame:
         df = self.frames[(sym, tf)]
@@ -154,7 +191,7 @@ class PlaybookMarket:
 
     def context(self, sym: str, now: pd.Timestamp) -> MarketContext | None:
         snap = self.snapshot_at_or_before(sym, now)
-        chain = self.chain.get((sym, snap)) if snap is not None else None
+        chain = self.chain_at(sym, snap) if snap is not None else None
         is_index = sym in INDEX_SYMBOLS
         return build_context(
             sym,
@@ -351,7 +388,7 @@ def build_plan_from_intent(
 def _leg_quote(
     mkt: PlaybookMarket, o: _Open, symbol: str, snap: pd.Timestamp | None
 ) -> tuple[float, float, float] | None:
-    q = mkt.quote.get((symbol, snap)) if snap is not None else None
+    q = mkt.quote.get((symbol, snap.value)) if snap is not None else None
     if q is not None:
         o.last_q[symbol] = q
         return q
@@ -523,7 +560,7 @@ def run_playbook_backtest(
     blocked: list[PlaybookTrade] = []
     gate_rejections: list[tuple[str, list[str]]] = []
     latency = pd.Timedelta(minutes=cfg.fill_latency_min)
-    book: dict[tuple[str, str], _Open] = {}  # (symbol, holding) -> open position; swing persists
+    book: dict[tuple[str, str], _Open] = {}  # (symbol, book) -> open position; positional persists
 
     for day in run_days:
         state = DailyRiskState(trading_date=day)
@@ -614,13 +651,11 @@ def run_playbook_backtest(
             if mins % cfg.decision_minutes != 0:
                 continue
             for sym in mkt.symbols:
-                if (sym, "intraday") in book and (sym, "swing") in book:
-                    continue
                 ctx = mkt.context(sym, now)
                 if ctx is None:
                     continue
                 for intent, violations in generate_intents(ctx, memory, cfg.params, events):
-                    key = (sym, intent.holding)
+                    key = (sym, intent.book)
                     if key in book:
                         continue
                     if violations:
@@ -647,11 +682,15 @@ def run_playbook_backtest(
                     fill_snap = mkt.snapshot_at_or_after(sym, now + latency)
                     if fill_snap is None:
                         continue
-                    plan = build_plan_from_intent(intent, mkt.chain[(sym, fill_snap)], fill_snap)
+                    chain_df = mkt.chain_at(sym, fill_snap)
+                    if chain_df is None:
+                        continue
+                    plan = build_plan_from_intent(intent, chain_df, fill_snap)
                     if plan is None:
                         continue
                     if intent.holding == "swing":
                         plan = plan.model_copy(update={"product": "NRML"})
+                    plan = plan.model_copy(update={"book": intent.book})
                     used = sum(x.pos.margin_used_inr for x in book.values())
                     acct = AccountMarginSnapshot(
                         timestamp=now.to_pydatetime(),
@@ -672,7 +711,7 @@ def run_playbook_backtest(
                     net_entry = 0.0
                     last_q: dict[str, tuple[float, float, float]] = {}
                     for leg in plan.legs:
-                        q = mkt.quote[(leg.symbol, fill_snap)]
+                        q = mkt.quote[(leg.symbol, fill_snap.value)]
                         last_q[leg.symbol] = q
                         px = _fill(q, leg.side, cfg.slippage_ticks)
                         qty = leg.lot_size * leg.ratio * lots
@@ -708,6 +747,7 @@ def run_playbook_backtest(
                         margin_used_inr=verdict.estimated_margin_inr,
                         opened_at=now.to_pydatetime(),
                         product=plan.product,
+                        book=plan.book,
                     )
                     book[key] = _Open(
                         intent=intent,

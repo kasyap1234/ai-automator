@@ -128,7 +128,11 @@ class RiskGate:
         # 5. Duplicate-order / active-symbol lock
         open_positions = [p for p in active_positions if p.status == "OPEN"]
         # an intraday and a positional book may coexist on one underlying; lock per product
-        open_symbols = {p.underlying for p in open_positions if p.product == plan.product}
+        open_symbols = {
+            p.underlying
+            for p in open_positions
+            if p.product == plan.product and p.book == plan.book
+        }
         if plan.underlying in open_symbols or (
             pending_symbols is not None and plan.underlying in pending_symbols
         ):

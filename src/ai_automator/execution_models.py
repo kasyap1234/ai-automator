@@ -92,6 +92,7 @@ class TradePlan(BaseModel):
     estimated_margin_per_lot_inr: float = Field(gt=0)
     position_size_scale: float = Field(default=1.0, gt=0.0, le=1.0)
     product: Literal["MIS", "NRML"] = "MIS"  # NRML = positional (held overnight)
+    book: str = ""  # strategy family slot (rules engine); "" = legacy one-slot-per-underlying
     thesis: str = ""
     devils_advocate_notes: str = ""
     final_decision_notes: str = ""
@@ -138,6 +139,7 @@ class ActivePosition(BaseModel):
     margin_used_inr: float = Field(ge=0)
     opened_at: datetime
     product: Literal["MIS", "NRML"] = "MIS"
+    book: str = ""
     status: Literal["OPEN", "CLOSED"] = "OPEN"
     realized_pnl_inr: float = 0.0
 

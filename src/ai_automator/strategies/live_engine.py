@@ -154,8 +154,13 @@ class RulesDecisionEngine:
                 plan = None
                 if not violations:
                     plan = build_plan_from_intent(intent, chain, pd.Timestamp(now))
-                    if plan is not None and intent.holding == "swing":
-                        plan = plan.model_copy(update={"product": "NRML"})
+                    if plan is not None:
+                        plan = plan.model_copy(
+                            update={
+                                "product": "NRML" if intent.holding == "swing" else "MIS",
+                                "book": intent.book,
+                            }
+                        )
                 out.append(RulesProposal(intent, plan, violations, ctx))
         return out
 

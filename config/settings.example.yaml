@@ -43,7 +43,7 @@ risk:
   max_risk_per_trade_pct: 2.5
   max_daily_drawdown_pct: 5.0
   max_concurrent_trades: 5
-  max_correlated_positions: 3  # intraday + positional books can coexist on indices
+  max_correlated_positions: 4  # intraday + premium + directional books per index (backtested)
   max_collateral_utilization_pct: 80.0
   min_risk_reward: 0.9
   min_credit_risk_reward: 0.10  # far-OTM credit spreads: low R:R, 70-95% win rate in backtests
@@ -61,7 +61,7 @@ risk:
   min_target_r: 2.0  # targets below 2R get extended (backtest: 1.5R -> 2R lifted net PnL)
   swing_entry_start_ist: "14:30"  # positional (NRML) entries are decided near the close
   swing_entry_end_ist: "15:20"
-  max_swing_positions: 2
+  max_swing_positions: 4
 
 execution:
   market_protection_pct: 1.5

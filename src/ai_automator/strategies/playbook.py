@@ -28,6 +28,20 @@ BEAR = PositionDirection.BEARISH
 NEUTRAL = PositionDirection.NEUTRAL
 
 
+POSITIONAL_PREMIUM = {"SWING_CREDIT", "SWING_REVERSION"}
+POSITIONAL_DIRECTIONAL = {"SWING_TREND"}
+
+
+def book_of(strategy: str) -> str:
+    """Position slot per underlying: one intraday, one positional-premium, one positional-
+    directional book may be open at once (premium decay and trend exposure are separate bets)."""
+    if strategy in POSITIONAL_PREMIUM:
+        return "premium"
+    if strategy in POSITIONAL_DIRECTIONAL:
+        return "directional"
+    return "intraday"
+
+
 @dataclass(frozen=True)
 class TradeIntent:
     strategy: str
@@ -51,16 +65,22 @@ class TradeIntent:
     stop_on_close_only: bool = False  # swing trend: judge the stop on the last bar of the day
     max_hold_days: int = 5
 
+    @property
+    def book(self) -> str:
+        return book_of(self.strategy)
+
 
 @dataclass(frozen=True)
 class PlaybookParams:
-    # RANGE_CONDOR (intraday) is off by default: too little intraday theta; it lost on trend
-    # days in backtests. Overnight premium selling (SWING_CREDIT) is the robust version.
+    # Off by default after backtests: RANGE_CONDOR (too little intraday theta; lost on trend
+    # days) and GAP_FADE (lost in both halves on indices). Code kept for re-testing.
     enabled: tuple[str, ...] = (
         "TREND_ORB",
         "TREND_PULLBACK",
         "RANGE_FADE",
+        "RS_MOMENTUM",
         "SWING_CREDIT",
+        "SWING_REVERSION",
         "SWING_TREND",
     )
     target_r: float = 2.0
