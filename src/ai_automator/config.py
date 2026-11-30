@@ -194,6 +194,10 @@ class RuntimeConfig(BaseModel):
     enable_event_wakeups: bool = True
     auto_track_advisories: bool = True
     premarket_ping_ist: str = "08:55"
+    # Wall-clock time after which positional (NRML) ENTRY alerts are not sent: a late cycle
+    # (restart, slow fetch) could otherwise alert a minute before the 15:30 close, too late to
+    # place 2-4 legs by hand. Exit alerts are unaffected. None = no cutoff.
+    positional_entry_send_cutoff_ist: str | None = None
     feed_disconnect_alert_seconds: int = Field(default=30, ge=5, le=300)
 
 

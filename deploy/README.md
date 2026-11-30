@@ -70,8 +70,15 @@ On start the bot sends **"Advisory daemon online"**. Then on weekdays:
 - 08:55 IST: pre-market feed check message.
 - 09:30 to 15:15 IST: a decision every 15 minutes (20 s after each boundary). A slot missed by
   a restart is still decided, on the bars as of its boundary, until the next slot is due.
-  Only the positional (NRML) strategies are enabled (`runtime.rules_strategies`), so entries
-  come 14:30 to 15:20; the intraday ones lost in 2 of 3 periods of the Jul-Nov 2026 test.
+  Only the positional (NRML) strategies are enabled (`runtime.rules_strategies`). Since
+  2026-11-30 their entry alerts come only from the **15:15 slot** (sent at about 15:15:20),
+  the time the daily backtest decides (`risk.swing_entry_start_ist: "15:15"`; before, the
+  14:45 and 15:00 slots could fire too). No entry alert is sent after **15:22** wall-clock
+  time (`runtime.positional_entry_send_cutoff_ist`), even from a slot recovered late after a
+  restart; it is logged as suppressed instead. Exit alerts are not affected. The intraday
+  strategies stay off: they lost in 2 of 3 periods of the Jul-Nov 2026 test.
+  `journalctl` shows each cycle's duration ("Decision cycle 15:15 (NNs)"): if the 15:15 cycle
+  regularly takes more than ~3 minutes, move the cutoff later.
   Since 2026-11-30 SWING_CREDIT sells only bull put spreads and condors (no bear call spreads;
   they lost in 2010-19 and 2020-26), and the risk gate caps what all open structures plus the
   new one would lose together in a one-way gap (`risk.max_crash_loss_pct`). See
@@ -109,9 +116,10 @@ replays the same sessions in the daily backtest with the live settings (intraday
 strategy. The report is printed and saved to `data/live_compare/<date>.txt` and `.csv`.
 
 What to look at, in order:
-- **Signals**: trades only one side took. Some are expected (live enters at the first 15-min
-  slot from 14:30 on live quotes; the backtest decides at 15:15 on the bhavcopy close), but
-  most signals should appear in both.
+- **Signals**: trades only one side took. Some are expected (live decides at 15:15 on live
+  quotes and the bars up to 15:15; the backtest at "15:15" on the bhavcopy close, i.e. the
+  full session, with a modelled spread), but most signals should appear in both. An entry
+  suppressed by the 15:22 cutoff shows up as backtest-only.
 - **Entry credit per unit, live minus backtest**: negative means real quotes pay less than the
   backtest assumes (wider spreads than its 0.4% half-spread).
 - **P&L per lot, live vs backtest** on trades closed in both: the gap is the backtest's

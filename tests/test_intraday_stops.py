@@ -16,16 +16,37 @@ def _px(spot: float, k: float, vol: float = 0.15) -> float:
 
 def _bull_put(close_spot: float) -> tuple[SimpleNamespace, dict]:
     legs = [
-        PositionLeg(symbol="S", underlying="NIFTY", expiry=EXP, strike=23500,
-                    option_type=OptionType.PE, side=OrderSide.SELL, lot_size=65, lots=1,
-                    avg_entry_price=60.0),
-        PositionLeg(symbol="L", underlying="NIFTY", expiry=EXP, strike=23300,
-                    option_type=OptionType.PE, side=OrderSide.BUY, lot_size=65, lots=1,
-                    avg_entry_price=35.0),
+        PositionLeg(
+            symbol="S",
+            underlying="NIFTY",
+            expiry=EXP,
+            strike=23500,
+            option_type=OptionType.PE,
+            side=OrderSide.SELL,
+            lot_size=65,
+            lots=1,
+            avg_entry_price=60.0,
+        ),
+        PositionLeg(
+            symbol="L",
+            underlying="NIFTY",
+            expiry=EXP,
+            strike=23300,
+            option_type=OptionType.PE,
+            side=OrderSide.BUY,
+            lot_size=65,
+            lots=1,
+            avg_entry_price=35.0,
+        ),
     ]
     intent = SimpleNamespace(structure="credit_spread", premium_stop_mult=2.0)
-    o = SimpleNamespace(intent=intent, pos=SimpleNamespace(legs=legs), net_entry=-25.0,
-                        stop_low=23500.0, stop_high=None)
+    o = SimpleNamespace(
+        intent=intent,
+        pos=SimpleNamespace(legs=legs),
+        net_entry=-25.0,
+        stop_low=23500.0,
+        stop_high=None,
+    )
     prints = {
         "S": (320.0, 40.0, _px(close_spot, 23500), True),
         "L": (110.0, 20.0, _px(close_spot, 23300), True),

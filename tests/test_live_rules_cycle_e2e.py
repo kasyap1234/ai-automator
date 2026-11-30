@@ -241,3 +241,62 @@ async def test_stop_on_a_later_day_survives_day_roll_for_checklist_c4(tmp_path: 
     orch.rules_engine._day = None  # type: ignore[union-attr]
     orch._rehydrate_rules_memory(t)
     assert key in orch.rules_engine.memory.stopped  # type: ignore[union-attr]
+
+
+def _rules_orch(tmp_path: Path, sent: list[str], **risk) -> TradingEngineOrchestrator:
+    cfg = AppConfig()
+    cfg.runtime.decision_engine = "rules"
+    cfg.runtime.rules_symbols = ["NIFTY"]
+    cfg.telegram.enabled = True
+    cfg.storage.sqlite_path = str(tmp_path / "state.db")
+    cfg.storage.events_path = str(tmp_path / "none.yaml")
+    cfg.risk.max_risk_per_trade_pct = 7.0
+    cfg.risk.max_daily_drawdown_pct = 10.5
+    cfg.risk.min_credit_risk_reward = 0.10
+    cfg.risk.max_charges_to_reward_pct = 20.0
+    cfg.risk.max_correlated_positions = 10
+    cfg.risk.max_swing_positions = 10
+    for k, v in risk.items():
+        setattr(cfg.risk, k, v)
+
+    def tg(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content)["text"])
+        return httpx.Response(200, json={"ok": True})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(tg))
+    return TradingEngineOrchestrator(
+        config=cfg,
+        provider=FakeUpstox(),
+        scanner=SimpleNamespace(),  # type: ignore[arg-type]
+        graph=SimpleNamespace(),  # type: ignore[arg-type]
+        risk_gate=RiskGate(cfg.risk, cfg.collateral, cfg.execution),
+        risk_store=RiskStateStore(cfg.storage.sqlite_path),
+        notifier=TelegramNotifier(cfg.telegram, bot_token="t", chat_id="1", client=client),
+    )
+
+
+@pytest.mark.asyncio
+async def test_positional_entry_alert_suppressed_past_wall_clock_cutoff(tmp_path: Path) -> None:
+    sent: list[str] = []
+    orch = _rules_orch(tmp_path, sent)
+    orch.config.runtime.positional_entry_send_cutoff_ist = "15:22"
+    # a late cycle: decided as of its slot (NOW), but the real clock is 15:25
+    orch.wall_clock = lambda: NOW.replace(hour=15, minute=25)
+    res = await orch.run_decision_cycle(now_ist=NOW, render_charts=False)
+    assert res.advisories == [] and sent == []
+    assert any("suppressed (past 15:22 cutoff)" in n for n in res.notes), res.notes
+    assert orch.advisory_tracker.get_open_tracked() == []  # not tracked, not marked fired
+    # in time: the same setup is sent
+    orch.wall_clock = lambda: NOW
+    res = await orch.run_decision_cycle(now_ist=NOW, render_charts=False)
+    assert "SWING_CREDIT" in {a.strategy for a in res.advisories}
+    assert len(sent) == len(res.advisories)
+
+
+@pytest.mark.asyncio
+async def test_swing_window_from_1515_rejects_an_earlier_positional_entry(tmp_path: Path) -> None:
+    sent: list[str] = []
+    orch = _rules_orch(tmp_path, sent, swing_entry_start_ist="15:15")
+    res = await orch.run_decision_cycle(now_ist=NOW, render_charts=False)  # 14:45
+    assert res.advisories == [] and sent == []
+    assert any("outside swing entry window 15:15-15:20" in n for n in res.notes), res.notes

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, time
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -97,6 +97,8 @@ class TradingEngineOrchestrator:
         self.risk_gate = risk_gate
         self.risk_store = risk_store
         self.notifier = notifier or NullNotifier()
+        # real time, for send cutoffs: a late cycle's now_ist is backdated to its slot
+        self.wall_clock = lambda: datetime.now(tz=IST)
         self.watchdog = watchdog or FeedWatchdog(config.runtime)
         self.enable_research_tools = enable_research_tools
         self._account_snapshot = account_snapshot
@@ -603,6 +605,20 @@ class TradingEngineOrchestrator:
             advisory = advisory.model_copy(
                 update={"est_pnl_at_stop_inr": stop_pnl, "est_pnl_at_target_inr": target_pnl}
             )
+            cutoff = self.config.runtime.positional_entry_send_cutoff_ist
+            if product == "NRML" and cutoff:
+                ch, cm = (int(x) for x in cutoff.split(":"))
+                wall = self.wall_clock().astimezone(IST)
+                if wall.time() >= time(ch, cm):
+                    logger.warning(
+                        "Suppressed %s %s entry alert: %s IST is past the %s send cutoff",
+                        it.underlying, it.strategy, wall.strftime("%H:%M:%S"), cutoff,
+                    )
+                    notes.append(
+                        f"{it.underlying} {it.strategy}: entry alert suppressed "
+                        f"(past {cutoff} cutoff)"
+                    )
+                    continue
             try:
                 await self.notifier.send_strategy_advisory(advisory)
             except Exception as exc:

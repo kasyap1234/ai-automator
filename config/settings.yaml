@@ -75,7 +75,11 @@ risk:
   # With MONTHLY_PUT on (fixed pricing): Jul24-Nov26 max DD 14.8 -> 13.3%, worst day
   # -24.3k -> -18.3k, return 28.8 -> 27.6%/yr; 2010-24 unchanged. 0 = off.
   max_crash_loss_pct: 20.0
-  swing_entry_start_ist: "14:30"  # positional (NRML) entries are decided near the close
+  # Positional (NRML) entries only at the 15:15 decision slot, the time the daily backtest
+  # decides (on the bhavcopy close). The playbook's own minimum (sc/st_entry_min = 14:45) used
+  # to allow 14:45 and 15:00 as well. End 15:20 bounds the decision time (a 15:15 cycle is
+  # evaluated at ~15:15:20); runtime.positional_entry_send_cutoff_ist bounds the wall clock.
+  swing_entry_start_ist: "15:15"
   swing_entry_end_ist: "15:20"
   max_swing_positions: 10
 
@@ -136,6 +140,9 @@ runtime:
   enable_event_wakeups: true
   auto_track_advisories: true
   premarket_ping_ist: "08:55"
+  # no positional ENTRY alert after this wall-clock time (too late to place 2-4 legs by hand
+  # before 15:30); exit alerts are unaffected
+  positional_entry_send_cutoff_ist: "15:22"
   feed_disconnect_alert_seconds: 30
 
 telegram:

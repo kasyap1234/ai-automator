@@ -6,8 +6,9 @@ charges). This runs the daily bhavcopy backtest over the same dates with the liv
 (rules_symbols, rules_strategies, crash cap, intraday stops "anchored" because live stops
 credit structures intraday) and pairs trades on (entry date, index, strategy).
 
-Known, expected differences: live enters at the first 15-min slot from 14:30 that signals,
-on live bid/ask; the backtest decides at 15:15 on the bhavcopy close with a modelled spread.
+Known, expected differences: live decides at the 15:15 slot on live bid/ask and the bars up
+to 15:15 (entry alerts after the 15:22 wall-clock cutoff are suppressed); the backtest's
+"15:15" is the bhavcopy close, i.e. the full session, with a modelled spread.
 Both start flat on `start`, so positions opened earlier are ignored.
 """
 

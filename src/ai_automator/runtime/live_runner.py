@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import time as _time
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
@@ -542,12 +543,14 @@ class LiveTradingDaemon:
 
             if should_run_cycle:
                 try:
+                    t0 = _time.monotonic()
                     res = await self.orchestrator.run_decision_cycle(
                         now_ist=decide_at, render_charts=False
                     )
                     logger.info(
-                        "Decision cycle %s: %d advisory(ies) sent%s",
+                        "Decision cycle %s (%.0fs): %d advisory(ies) sent%s",
                         decide_at.strftime("%H:%M"),
+                        _time.monotonic() - t0,
                         len(getattr(res, "advisories", []) or []),
                         ("; " + " | ".join(res.notes)) if getattr(res, "notes", None) else "",
                     )

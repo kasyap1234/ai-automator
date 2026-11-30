@@ -6,8 +6,12 @@ from ai_automator.backtest.engine import PlaybookResult
 def _res(yield_pct: float) -> PlaybookResult:
     days = [date(2025, 1, 1), date(2025, 12, 31)]  # 365 calendar days
     return PlaybookResult(
-        name="t", days=days, trades=[], initial_capital_inr=400_000.0,
-        idle_yield_pct=yield_pct, cash_buffer_pct=0.10,
+        name="t",
+        days=days,
+        trades=[],
+        initial_capital_inr=400_000.0,
+        idle_yield_pct=yield_pct,
+        cash_buffer_pct=0.10,
     )
 
 
