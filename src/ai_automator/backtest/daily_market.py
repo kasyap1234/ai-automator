@@ -348,6 +348,30 @@ class DailyMarket:
             )
         }
 
+    # ------------------------------------------------------------------ intraday stress
+    def day_spot_ohlc(self, sym: str, d: date) -> tuple[float, float, float, float] | None:
+        bar = self.daily.get(sym)
+        if bar is None or d not in bar.index:
+            return None
+        r = bar.loc[d]
+        return float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"])
+
+    def day_leg_prints(self, sym: str, d: date) -> dict[str, tuple[float, float, float, bool]]:
+        """contract symbol -> (high, low, close, traded) for the day, from the bhavcopy."""
+        g = self._day_opts(sym, d)
+        if g is None:
+            return {}
+        return {
+            contract_symbol(sym, e, k, ot): (float(h), float(lo), float(c), bool(v > 0))
+            for e, k, ot, h, lo, c, v in zip(
+                g["expiry"], g["strike"], g["option_type"], g["high"], g["low"], g["close"],
+                g["volume"], strict=True,
+            )
+        }
+
+    def leg_half_spread(self, sym: str, px: float, traded: bool) -> float:
+        return float(self._half_spread(sym, np.array([px]), np.array([traded]))[0])
+
     # ------------------------------------------------------------------ engine interface
     def day_bar_closes(self, sym: str, day: date) -> list[pd.Timestamp]:
         if (sym, day) not in self._slices:

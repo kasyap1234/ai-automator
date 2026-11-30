@@ -220,6 +220,9 @@ class EngineConfig:
     fill_latency_min: int = 5
     slippage_ticks: int = 1
     partial_at_r: float | None = None  # mirror AdvisoryTracker 60% trail alert if set
+    # Stress test: fire credit-structure stops intraday like the live tracker
+    # (backtest/intraday_stops.py). None = twice-daily checks only; "model" | "worst".
+    intraday_stops: str | None = None
 
 
 @dataclass
@@ -425,6 +428,23 @@ def _mark_cost_to_close(mkt: PlaybookMarket, o: _Open, snap: pd.Timestamp) -> fl
     return total
 
 
+def _close_at(
+    mkt, o: _Open, sym: str, prices: dict[str, tuple[float, bool]], ticks: int
+) -> None:
+    """Close every open lot at given per-leg mids (intraday stress exits), bid/ask aware."""
+    for leg in o.pos.legs:
+        mid, traded = prices[leg.symbol]
+        hs = mkt.leg_half_spread(sym, mid, traded)
+        xside = OrderSide.SELL if leg.side == OrderSide.BUY else OrderSide.BUY
+        slip = 0.05 * ticks
+        px = max(0.05, mid - hs - slip) if xside == OrderSide.SELL else mid + hs + slip
+        qty = leg.lot_size * leg.ratio * o.lots_open
+        sign = 1.0 if leg.side == OrderSide.BUY else -1.0
+        o.gross += sign * (px - leg.avg_entry_price) * qty
+        o.charges += compute_leg_charges_inr(xside, px, qty)
+    o.lots_open = 0
+
+
 def _close(mkt: PlaybookMarket, o: _Open, snap: pd.Timestamp | None, lots: int, ticks: int) -> bool:
     quotes = [_leg_quote(mkt, o, leg.symbol, snap) for leg in o.pos.legs]
     if any(q is None for q in quotes) or lots <= 0:
@@ -617,9 +637,9 @@ def run_playbook_backtest(
             sym = key[0]
             net = o.gross - o.charges
             state = gate.record_trade_closed(
-                state, sym, net, reason == "STOP", when.to_pydatetime(), capital
+                state, sym, net, reason.startswith("STOP"), when.to_pydatetime(), capital
             )
-            if reason == "STOP":
+            if reason.startswith("STOP"):
                 memory.stopped.add((sym, o.intent.strategy, o.intent.direction.value))  # noqa: B023
             trades.append(
                 PlaybookTrade(
@@ -644,6 +664,23 @@ def run_playbook_backtest(
             del book[key]
 
         for now in closes:
+            if cfg.intraday_stops and now == closes[-1] and hasattr(mkt, "day_leg_prints"):
+                from ai_automator.backtest.intraday_stops import intraday_stop_prices
+
+                # live fires these stops between the 09:15 and 15:15 snapshots
+                for key, o in list(book.items()):
+                    if o.entry_day is None or o.entry_day >= day:
+                        continue
+                    ohlc = mkt.day_spot_ohlc(key[0], day)
+                    if ohlc is None:
+                        continue
+                    prices = intraday_stop_prices(
+                        o, day, cfg.intraday_stops, *ohlc, mkt.day_leg_prints(key[0], day)
+                    )
+                    if prices is None or any(leg.symbol not in prices for leg in o.pos.legs):
+                        continue
+                    _close_at(mkt, o, key[0], prices, cfg.slippage_ticks)
+                    _finish(key, o, "STOP_INTRADAY", now)
             # ---------------- manage open positions ----------------
             for key, o in list(book.items()):
                 sym = key[0]
