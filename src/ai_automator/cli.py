@@ -276,9 +276,10 @@ def _cmd_record_session(
                 session_dir=Path(session_dir) if session_dir else None,
                 recordings_root=None if session_dir else Path(cfg.storage.recordings_dir),
                 interval_seconds=interval_seconds,
-                respect_market_hours=not ignore_market_hours,
             )
-            return await loop.run(max_snapshots=max_snapshots)
+            return await loop.run_forever(
+                market_hours_only=not ignore_market_hours, max_snapshots=max_snapshots
+            )
         finally:
             await provider.close()
 
@@ -319,6 +320,18 @@ def _cmd_run_live(config_path: str) -> int:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    # httpx logs every request URL at INFO; Telegram URLs carry the bot token
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    if cfg.telegram.enabled and not (
+        os.getenv(cfg.telegram.bot_token_env) and os.getenv(cfg.telegram.chat_id_env)
+    ):
+        # otherwise every advisory is silently auto-tracked as taken without being delivered
+        logging.error(
+            "telegram.enabled but %s / %s not set; refusing to run unseen advisories",
+            cfg.telegram.bot_token_env,
+            cfg.telegram.chat_id_env,
+        )
+        return 2
     provider = UpstoxDataProvider(cfg.upstox)
     context_fetcher = LiveContextFetcher() if cfg.runtime.enable_live_context else None
     orchestrator = _build_orchestrator(
@@ -337,10 +350,32 @@ def _cmd_run_live(config_path: str) -> int:
         telegram_notifier=telegram,
     )
 
+    recorder = (
+        LiveSessionRecorderLoop(
+            provider=provider,
+            recordings_root=Path(cfg.storage.recordings_dir) / "live",
+            interval_seconds=cfg.runtime.record_interval_seconds,
+            symbols=list(cfg.runtime.rules_symbols),
+            include_breadth=False,
+        )
+        if cfg.runtime.record_sessions
+        else None
+    )
+
+    async def _record_forever() -> None:
+        assert recorder is not None
+        try:
+            await recorder.run_forever(market_hours_only=True)
+        except Exception as exc:  # recording must never take the advisory daemon down
+            logging.getLogger(__name__).warning("Session recorder stopped: %s", exc)
+
     async def _run() -> None:
+        rec_task = asyncio.create_task(_record_forever()) if recorder is not None else None
         try:
             await daemon.run()
         finally:
+            if rec_task is not None:
+                rec_task.cancel()
             await provider.close()
             if context_fetcher is not None:
                 await context_fetcher.close()
@@ -352,6 +387,56 @@ def _cmd_run_live(config_path: str) -> int:
     except KeyboardInterrupt:
         pass
     return 0
+
+
+def _cmd_check_setup(config_path: str) -> int:
+    """Pre-deployment check: Upstox token + data endpoints + Telegram delivery."""
+    cfg = load_config(config_path)
+    provider = UpstoxDataProvider(cfg.upstox)
+    results: list[tuple[str, bool, str]] = []
+
+    async def _run() -> None:
+        try:
+            ok = await provider.ping()
+            results.append(("Upstox token / market quote", ok, cfg.upstox.access_token_env))
+            for sym in cfg.runtime.rules_symbols:
+                try:
+                    d5 = await provider.get_candles(sym, "5m", limit=5)
+                    d1 = await provider.get_candles(sym, "1d", limit=300)
+                    exps = await provider.get_available_expiries(sym)
+                    chain = await provider.get_option_chain(sym, exps[0]) if exps else None
+                    detail = (
+                        f"5m last {d5.index[-1] if not d5.empty else 'NONE'}, "
+                        f"{len(d1)} daily bars, next expiry {exps[0] if exps else 'NONE'}, "
+                        f"chain {len(chain.contracts) if chain else 0} contracts "
+                        f"(lot {chain.contracts[0].lot_size if chain and chain.contracts else '?'})"
+                    )
+                    good = not d5.empty and len(d1) >= 150 and chain is not None
+                    results.append((f"{sym} data", good, detail))
+                except Exception as exc:
+                    results.append((f"{sym} data", False, str(exc)[:200]))
+            if cfg.telegram.enabled:
+                tg = TelegramNotifier(cfg.telegram)
+                try:
+                    if not tg.bot_token or not tg.chat_id:
+                        raise RuntimeError(
+                            f"set {cfg.telegram.bot_token_env} and {cfg.telegram.chat_id_env}"
+                        )
+                    await tg.send_alert("Setup check", "Telegram delivery works.", urgent=False)
+                    results.append(("Telegram send", True, f"chat {tg.chat_id}"))
+                except Exception as exc:
+                    results.append(("Telegram send", False, str(exc)[:200]))
+                finally:
+                    await tg.close()
+            else:
+                results.append(("Telegram send", False, "telegram.enabled is false in config"))
+        finally:
+            await provider.close()
+
+    asyncio.run(_run())
+    for name, ok, detail in results:
+        print(f"[{'OK' if ok else 'FAIL'}] {name}: {detail}")
+    return 0 if all(ok for _, ok, _ in results) else 1
 
 
 def _cmd_backtest_policy(
@@ -462,6 +547,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_live.add_argument("--config", default="config/settings.yaml")
 
+    p_chk = sub.add_parser(
+        "check-setup",
+        help="Verify Upstox token, market-data endpoints and Telegram delivery",
+    )
+    p_chk.add_argument("--config", default="config/settings.yaml")
+
     return parser
 
 
@@ -516,6 +607,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.command == "run-live":
         return _cmd_run_live(config_path=args.config)
+    if args.command == "check-setup":
+        return _cmd_check_setup(config_path=args.config)
     return 1
 
 

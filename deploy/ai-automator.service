@@ -1,0 +1,19 @@
+[Unit]
+Description=ai-automator live advisory daemon (Upstox data -> rules playbook -> Telegram alerts)
+After=network-online.target time-sync.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kasyap
+WorkingDirectory=/opt/ai-automator
+EnvironmentFile=/etc/ai-automator.env
+Environment=PYTHONUNBUFFERED=1
+Environment=MPLBACKEND=Agg
+ExecStart=/opt/ai-automator/.venv/bin/ai-automator run-live --config config/settings.yaml
+Restart=always
+RestartSec=15
+MemoryHigh=500M
+
+[Install]
+WantedBy=multi-user.target

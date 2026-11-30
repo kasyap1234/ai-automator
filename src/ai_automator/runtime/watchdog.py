@@ -1,4 +1,4 @@
-"""Feed health watchdog and 08:55 IST pre-market login/margin readiness check."""
+"""Feed health watchdog and 08:55 IST pre-market Upstox feed readiness check."""
 
 from __future__ import annotations
 
@@ -36,15 +36,24 @@ class FeedWatchdog:
         now_t = now_ist.timetz().replace(tzinfo=None)
         today = now_ist.date()
 
-        # 1. Daily 08:55 IST pre-market check (fires once per trading day)
-        if now_t >= self._premarket_time and self._last_premarket_date != today:
+        weekday = now_ist.weekday() < 5
+        # alert on outages only around market hours (Upstox maintenance windows at night and
+        # weekends are not actionable); state is still tracked so recovery is reported
+        in_session = weekday and time(8, 45) <= now_t <= time(15, 45)
+
+        # 1. Daily pre-market check (fires once per weekday, only before the close)
+        if (
+            weekday
+            and self._premarket_time <= now_t <= time(15, 30)
+            and self._last_premarket_date != today
+        ):
             self._last_premarket_date = today
-            status_txt = "OK" if feed_ok else "FAILED (check Kite/OpenAlgo login)"
+            status_txt = "OK" if feed_ok else "FAILED (check / refresh the Upstox access token)"
             events.append(
                 WatchdogEvent(
                     kind="PREMARKET_CHECK",
                     timestamp=now_ist,
-                    message=f"08:55 Pre-market OpenAlgo/margin check: {status_txt}",
+                    message=f"Pre-market Upstox feed check: {status_txt}",
                 )
             )
 
@@ -54,7 +63,8 @@ class FeedWatchdog:
                 self._first_failure_at = now_ist
             elapsed = (now_ist - self._first_failure_at).total_seconds()
             if (
-                not self._disconnect_alerted
+                in_session
+                and not self._disconnect_alerted
                 and elapsed >= self.config.feed_disconnect_alert_seconds
             ):
                 self._disconnect_alerted = True
@@ -63,7 +73,7 @@ class FeedWatchdog:
                         kind="FEED_DISCONNECTED",
                         timestamp=now_ist,
                         message=(
-                            f"OpenAlgo/broker feed unreachable for {elapsed:.0f}s "
+                            f"Upstox market-data feed unreachable for {elapsed:.0f}s "
                             f"(>= {self.config.feed_disconnect_alert_seconds}s)"
                         ),
                     )
@@ -74,7 +84,7 @@ class FeedWatchdog:
                     WatchdogEvent(
                         kind="FEED_RECOVERED",
                         timestamp=now_ist,
-                        message="OpenAlgo/broker feed connectivity recovered",
+                        message="Upstox market-data feed connectivity recovered",
                     )
                 )
             self._first_failure_at = None

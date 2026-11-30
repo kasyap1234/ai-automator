@@ -1,0 +1,90 @@
+# Deploying the live advisory daemon on a GCP VM
+
+The daemon only reads market data (Upstox) and sends Telegram alerts. It places no orders.
+All market times are computed in IST inside the code, so the VM's timezone does not matter
+(setting it to IST just makes the logs easier to read).
+
+## 1. VM
+
+- Current VM: `instance-20261122-144735` (e2-micro, us-central1-f, Debian 13), user `kasyap`,
+  code in `/opt/ai-automator`, secrets in `/etc/ai-automator.env`. The steps below are for a fresh VM;
+  `deploy/ai-automator.service` is the unit installed there (adjust `User` on a new VM).
+- No inbound ports are needed: Telegram is polled, nothing listens.
+
+```bash
+sudo timedatectl set-timezone Asia/Kolkata
+sudo mkdir -p /opt/ai-automator && sudo chown $USER:$USER /opt/ai-automator
+```
+
+## 2. Code and Python
+
+From your machine (the repo has no git remote, and the VM has no rsync), stream a tarball:
+
+```bash
+tar czf - --exclude=.venv --exclude=.git --exclude=data/nse_bhavcopy --exclude='data/benchmark_work*' \
+  --exclude=data/recordings --exclude='data/*.db' --exclude='data/*.json' . \
+  | gcloud compute ssh instance-20261122-144735 --zone us-central1-f \
+      --command 'tar xzf - -C /opt/ai-automator'
+```
+
+Then on the VM:
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+cd /opt/ai-automator && ~/.local/bin/uv sync --frozen --no-dev
+```
+
+## 3. Secrets
+
+```bash
+sudo cp deploy/ai-automator.env.example /etc/ai-automator.env
+sudo nano /etc/ai-automator.env       # UPSTOX_ACCESS_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+sudo chown root:$USER /etc/ai-automator.env && sudo chmod 640 /etc/ai-automator.env
+```
+
+Use an Upstox **Analytics Token** (about a year of validity). A normal daily login token expires
+around 03:30 IST and the next morning's pre-market check would fail.
+
+## 4. Check before going live
+
+```bash
+cd /opt/ai-automator
+set -a; . /etc/ai-automator.env; set +a
+.venv/bin/ai-automator check-setup
+```
+
+Every line should say `[OK]`, and a "Setup check" message should arrive in Telegram. This works
+when the market is closed too.
+
+## 5. Run as a service
+
+```bash
+sudo cp deploy/ai-automator.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now ai-automator
+journalctl -u ai-automator -f
+```
+
+On start the bot sends **"Advisory daemon online"**. Then on weekdays:
+
+- 08:55 IST: pre-market feed check message.
+- 09:30 to 15:15 IST: a decision every 15 minutes (20 s after each boundary). A slot missed by
+  a restart is still decided, on the bars as of its boundary, until the next slot is due.
+  Only the positional (NRML) strategies are enabled (`runtime.rules_strategies`), so entries
+  come 14:30 to 15:20; the intraday ones lost in 2 of 3 periods of the Jul-Nov 2026 test.
+- 09:10 to 15:35 IST: candles + option chains for `rules_symbols` are saved every 5 minutes to
+  `data/recordings/live/<date>/` (`runtime.record_sessions`), to re-test intraday ideas later.
+- 09:15 to 15:30 IST: exit alerts for tracked advisories (stop, target, premium target/stop,
+  positional time exits, 15:10 intraday squareoff), checked every 30 s.
+  Exit alerts include the estimated rupee P&L from live leg bid/ask (also saved as
+  `est_pnl_inr` in `data/state.db`); "Spot R" only measures the spot move against the stop.
+
+Telegram commands from the configured chat: `/status`, `/pause`, `/resume`, `/took [SYMBOL]`.
+
+## Before trading on the alerts
+
+- Position sizes assume `upstox.paper_cash_inr` + `upstox.paper_collateral_inr` in
+  `config/settings.yaml` (now 5 L + 5 L). Set them to your real capital.
+- Every TAKE_TRADE alert is auto-tracked as if you took it (`runtime.auto_track_advisories`).
+- Updating: copy the new code, `uv sync --frozen --no-dev`, `sudo systemctl restart ai-automator`.
+  State (`data/state.db`) survives restarts; open positional advisories keep being tracked.

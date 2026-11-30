@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import logging
 import os
 import time as py_time
 from datetime import date, datetime, timedelta
@@ -42,6 +43,8 @@ _CANDLE_TF_MAP: dict[str, tuple[str, int, int]] = {
 }
 
 _CACHE_TTL_SECONDS = 12 * 3600
+
+logger = logging.getLogger(__name__)
 
 
 def _empty_candles_df() -> pd.DataFrame:
@@ -93,6 +96,8 @@ class UpstoxDataProvider(MarketDataProvider):
         self._client = client or httpx.AsyncClient(timeout=config.timeout_seconds)
 
         self._loaded = False
+        self._loaded_on: date | None = None
+        self._lot_by_expiry: dict[tuple[str, date], int] = {}
         self._universe: list[UnderlyingUniverseItem] = []
         self._equity_keys: dict[str, str] = {}
         self._lot_sizes: dict[str, int] = {}
@@ -124,12 +129,21 @@ class UpstoxDataProvider(MarketDataProvider):
             raise RuntimeError(f"Upstox error on {path}: {data}")
         return data if isinstance(data, dict) else {"data": data}
 
+    @staticmethod
+    def _instrument_day(ts: datetime) -> date:
+        """Upstox republishes the instrument master early morning; a "day" starts 07:00 IST."""
+        return (ts.astimezone(IST) - timedelta(hours=7)).date()
+
     async def _load_instrument_rows(self) -> list[dict[str, Any]]:
         cache_path = Path(self.config.instruments_cache_path)
-        use_cache = (
-            cache_path.exists()
-            and (py_time.time() - cache_path.stat().st_mtime) < _CACHE_TTL_SECONDS
-        )
+        use_cache = False
+        if cache_path.exists():
+            mtime = cache_path.stat().st_mtime
+            fresh = (py_time.time() - mtime) < _CACHE_TTL_SECONDS
+            same_day = self._instrument_day(
+                datetime.fromtimestamp(mtime, tz=IST)
+            ) == self._instrument_day(datetime.now(tz=IST))
+            use_cache = fresh and same_day
         if use_cache:
             raw_bytes = cache_path.read_bytes()
         else:
@@ -150,9 +164,23 @@ class UpstoxDataProvider(MarketDataProvider):
         return parsed if isinstance(parsed, list) else []
 
     async def _ensure_instruments(self) -> None:
-        if self._loaded:
+        now = datetime.now(tz=IST)
+        today = now.date()
+        if self._loaded and self._loaded_on == self._instrument_day(now):
             return
-        rows = await self._load_instrument_rows()
+        if self._loaded:
+            # long-running daemon: NSE lists new weekly expiries and revises lot sizes, so
+            # reload the instrument master once per day (the 12h file cache re-downloads it)
+            try:
+                rows = await self._load_instrument_rows()
+            except Exception as exc:
+                logger.warning("Instrument master refresh failed; keeping yesterday's: %s", exc)
+                self._loaded_on = self._instrument_day(now)
+                return
+        else:
+            rows = await self._load_instrument_rows()
+        self._lot_sizes = {}
+        self._lot_by_expiry = {}
 
         expiries_set: dict[str, set[date]] = {}
         futures_map: dict[str, list[tuple[date, str]]] = {}
@@ -190,7 +218,7 @@ class UpstoxDataProvider(MarketDataProvider):
                 expiries_set.setdefault(underlying, set()).add(exp_date)
                 lot = int(row.get("lot_size") or 1)
                 if lot > 0:
-                    self._lot_sizes[underlying] = lot
+                    self._lot_by_expiry[(underlying, exp_date)] = lot
                 if trading_sym:
                     self._symbol_to_key[trading_sym] = inst_key
                     self._key_to_symbol[inst_key] = trading_sym
@@ -200,6 +228,12 @@ class UpstoxDataProvider(MarketDataProvider):
                     self._symbol_to_key[trading_sym] = inst_key
 
         self._expiries_by_underlying = {u: sorted(exps) for u, exps in expiries_set.items()}
+        # default lot size per underlying = the nearest listed expiry's (current contracts)
+        for (und, exp_d), lot in sorted(self._lot_by_expiry.items(), key=lambda kv: kv[0][1]):
+            if exp_d >= today and und not in self._lot_sizes:
+                self._lot_sizes[und] = lot
+        for (und, _exp_d), lot in self._lot_by_expiry.items():
+            self._lot_sizes.setdefault(und, lot)
         self._futures_by_underlying = {
             u: sorted(futs, key=lambda x: x[0]) for u, futs in futures_map.items()
         }
@@ -240,6 +274,7 @@ class UpstoxDataProvider(MarketDataProvider):
 
         self._universe = universe
         self._loaded = True
+        self._loaded_on = self._instrument_day(now)
 
     def _resolve_underlying_key(self, symbol: str) -> str:
         sym_u = symbol.strip().upper()
@@ -319,8 +354,8 @@ class UpstoxDataProvider(MarketDataProvider):
                 frames.append(
                     self._parse_candle_rows(intra_res.get("data", {}).get("candles") or [])
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Upstox intraday %s candles for %s failed: %s", tf_str, symbol, exc)
 
         non_empty = [f for f in frames if not f.empty]
         if not non_empty:
@@ -402,7 +437,7 @@ class UpstoxDataProvider(MarketDataProvider):
         if spot <= 0:
             return None
 
-        lot_size = self._lot_sizes.get(sym_u, 1)
+        lot_size = self._lot_by_expiry.get((sym_u, expiry)) or self._lot_sizes.get(sym_u, 1)
         contracts: list[OptionContract] = []
         for row in rows:
             strike = float(row.get("strike_price") or 0.0)
@@ -419,8 +454,10 @@ class UpstoxDataProvider(MarketDataProvider):
                 greeks = opt.get("option_greeks") or {}
                 opt_key = str(opt.get("instrument_key") or "").strip()
                 ltp = float(md.get("ltp") or 0.0)
-                bid = float(md.get("bid_price") or 0.0) or ltp
-                ask = float(md.get("ask_price") or 0.0) or ltp
+                # keep 0 when there is no quote: plan building skips quote-less strikes
+                # (the backtest never selects contracts without a market) - LTP is not a fill
+                bid = float(md.get("bid_price") or 0.0)
+                ask = float(md.get("ask_price") or 0.0)
                 oi = int(md.get("oi") or 0)
                 prev_oi = int(md.get("prev_oi") or 0)
                 volume = int(md.get("volume") or 0)
@@ -515,6 +552,43 @@ class UpstoxDataProvider(MarketDataProvider):
             ltp=ltp,
             tick_size=0.05,
         )
+
+    async def get_quotes(self, symbols: list[str]) -> dict[str, QuoteTick]:
+        """Batch best bid/ask/LTP for option legs (one request per 450 instruments)."""
+        await self._ensure_instruments()
+        key_by_symbol: dict[str, str] = {}
+        for sym in symbols:
+            key = self._symbol_to_key.get(sym.strip().upper()) or self._symbol_to_key.get(sym)
+            if key:
+                key_by_symbol[sym] = key
+        symbol_by_key = {k: s for s, k in key_by_symbol.items()}
+        out: dict[str, QuoteTick] = {}
+        keys = list(symbol_by_key)
+        for i in range(0, len(keys), 450):
+            chunk = keys[i : i + 450]
+            res = await self._api_get(
+                "/v2/market-quote/quotes", params={"instrument_key": ",".join(chunk)}
+            )
+            for payload in (res.get("data") or {}).values():
+                if not isinstance(payload, dict):
+                    continue
+                sym = symbol_by_key.get(str(payload.get("instrument_token") or ""))
+                if sym is None:
+                    continue
+                ltp = float(payload.get("last_price") or 0.0)
+                depth = payload.get("depth") or {}
+                buy = depth.get("buy") or []
+                sell = depth.get("sell") or []
+                bid = float(buy[0].get("price") or 0.0) if buy else 0.0
+                ask = float(sell[0].get("price") or 0.0) if sell else 0.0
+                out[sym] = QuoteTick(
+                    symbol=sym,
+                    bid=bid if bid > 0 else ltp,
+                    ask=ask if ask > 0 else ltp,
+                    ltp=ltp,
+                    tick_size=0.05,
+                )
+        return out
 
     async def ping(self) -> bool:
         if not self._access_token:

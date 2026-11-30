@@ -174,6 +174,8 @@ class LiveSessionRecorderLoop:
         interval_seconds: int = 300,
         recordings_root: Path | str | None = None,
         symbol_delay_seconds: float = 0.0,
+        symbols: list[str] | None = None,
+        include_breadth: bool = True,
     ) -> None:
         if session_dir is None and recordings_root is None:
             raise ValueError("Either session_dir or recordings_root must be provided")
@@ -183,6 +185,8 @@ class LiveSessionRecorderLoop:
         self.recorder = SessionRecorder(self.session_dir) if self.session_dir else None
         self.interval_seconds = interval_seconds
         self.symbol_delay_seconds = symbol_delay_seconds
+        self.symbols = {s.upper() for s in symbols} if symbols else None
+        self.include_breadth = include_breadth
         self._active_date: date | None = None
         self._dated_recorder: SessionRecorder | None = None
 
@@ -202,6 +206,8 @@ class LiveSessionRecorderLoop:
         ts = now_ist or datetime.now(tz=IST)
         rec = self._recorder_for(ts)
         universe = await self.provider.get_fno_universe()
+        if self.symbols is not None:
+            universe = [u for u in universe if u.symbol.upper() in self.symbols]
         rec.record_universe(universe)
 
         candles_saved = 0
@@ -239,13 +245,14 @@ class LiveSessionRecorderLoop:
             if self.symbol_delay_seconds > 0:
                 await asyncio.sleep(self.symbol_delay_seconds)
 
-        try:
-            breadth = await self.provider.get_market_breadth(as_of=ts)
-            if breadth is not None:
-                rec.record_breadth(breadth)
-        except Exception as exc:
-            errors += 1
-            logger.warning("Failed fetching market breadth: %s", exc)
+        if self.include_breadth:
+            try:
+                breadth = await self.provider.get_market_breadth(as_of=ts)
+                if breadth is not None:
+                    rec.record_breadth(breadth)
+            except Exception as exc:
+                errors += 1
+                logger.warning("Failed fetching market breadth: %s", exc)
 
         rec.flush()
         return {
@@ -259,10 +266,13 @@ class LiveSessionRecorderLoop:
         self,
         stop_event: asyncio.Event | None = None,
         market_hours_only: bool = True,
-    ) -> None:
+        max_snapshots: int | None = None,
+    ) -> dict[str, int]:
         stop = stop_event or asyncio.Event()
         logged_outside_window = False
-        while not stop.is_set():
+        last: dict[str, int] = {}
+        taken = 0
+        while not stop.is_set() and (max_snapshots is None or taken < max_snapshots):
             now_ist = datetime.now(tz=IST)
             if market_hours_only and not is_market_recording_window(now_ist):
                 if not logged_outside_window:
@@ -278,17 +288,21 @@ class LiveSessionRecorderLoop:
 
             logged_outside_window = False
             try:
-                stats = await self.record_once(now_ist=now_ist)
-                logger.info("Recorded snapshot: %s", stats)
+                last = await self.record_once(now_ist=now_ist)
+                logger.info("Recorded snapshot: %s", last)
             except Exception as exc:
                 logger.warning(
                     "Recorder cycle failed (waiting for OpenAlgo/Upstox login?): %s",
                     exc,
                 )
+            taken += 1
+            if max_snapshots is not None and taken >= max_snapshots:
+                break
             try:
                 await asyncio.wait_for(stop.wait(), timeout=self.interval_seconds)
             except TimeoutError:
                 continue
+        return last
 
 
 class LiveTradingDaemon:
@@ -308,15 +322,29 @@ class LiveTradingDaemon:
         self._last_eod_date: date | None = None
         self._telegram_offset: int = 0
         self._startup_reconciled: bool = False
+        self._due_decision_time: datetime | None = None
 
     @staticmethod
     def _is_trading_day(now_ist: datetime) -> bool:
         return now_ist.weekday() < 5
 
+    # seconds after a 15m boundary before deciding: lets the feed finalise the last bar
+    SLOT_SETTLE_SECONDS = 20
+    # a slot missed by a slow cycle or a restart is still decided (as of its boundary) until
+    # the next slot is almost due; 2026-11-30 a 09:35 restart silently skipped the 09:30 slot
+    SLOT_MAX_LATE_SECONDS = 840
+    # beyond this the cycle runs "late": candles are cut at the slot boundary, so it sees the
+    # same bars an on-time decision would have
+    SLOT_LATE_AFTER_SECONDS = 60
+
     def _is_15m_close_slot(self, now_ist: datetime) -> bool:
         if not self._is_trading_day(now_ist):
             return False
-        t = now_ist.timetz().replace(tzinfo=None)
+        slot_start = now_ist.replace(minute=(now_ist.minute // 15) * 15, second=0, microsecond=0)
+        elapsed = (now_ist - slot_start).total_seconds()
+        if not (self.SLOT_SETTLE_SECONDS <= elapsed < self.SLOT_MAX_LATE_SECONDS):
+            return False
+        t = slot_start.timetz().replace(tzinfo=None)
         sh, sm = (int(x) for x in self.config.risk.entry_start_ist.split(":"))
         eh, em = (int(x) for x in self.config.risk.entry_end_ist.split(":"))
         end = time(eh, em)
@@ -326,13 +354,25 @@ class LiveTradingDaemon:
             end = max(end, time(wh, wm))
         if not (time(sh, sm) <= t <= end):
             return False
-        if t.minute % 15 != 0:
-            return False
         slot = (now_ist.date(), t.hour, t.minute)
         if self._last_candle_slot == slot:
             return False
         self._last_candle_slot = slot
+        self._due_decision_time = (
+            slot_start + timedelta(seconds=self.SLOT_SETTLE_SECONDS)
+            if elapsed > self.SLOT_LATE_AFTER_SECONDS
+            else now_ist
+        )
         return True
+
+    @staticmethod
+    def _in_alert_window(now_ist: datetime) -> bool:
+        """Exit alerts only while NSE is open: off-hours prices are stale and positional
+        time exits must fire at the open / 15:00, not at midnight or on a weekend."""
+        if now_ist.weekday() >= 5:
+            return False
+        t = now_ist.timetz().replace(tzinfo=None)
+        return time(9, 15) <= t <= time(15, 30)
 
     async def _poll_telegram_once(self) -> None:
         if self.telegram is None or not self.config.telegram.enabled:
@@ -366,11 +406,16 @@ class LiveTradingDaemon:
         for upd in updates:
             self._telegram_offset = max(self._telegram_offset, int(upd["update_id"]) + 1)
             msg = upd.get("message") or {}
+            sent_at = float(msg.get("date") or 0) if msg else 0.0
+            if sent_at and datetime.now(tz=IST).timestamp() - sent_at > 600:
+                continue  # queued while the daemon was down: never replay stale /pause etc.
             if msg and "text" in msg:
                 chat_id = msg["chat"]["id"]
                 reply = await self.telegram.handle_incoming(chat_id, msg["text"], handlers)
-                if reply != "UNAUTHORIZED":
-                    await self.telegram.send_alert("Command", reply, urgent=False)
+                if reply == "UNAUTHORIZED":
+                    logger.warning("Ignored Telegram command from unauthorised chat %s", chat_id)
+                else:
+                    await self.telegram.send_plain(reply)
 
     def _in_entry_window(self, now_ist: datetime) -> bool:
         if not self._is_trading_day(now_ist):
@@ -381,7 +426,12 @@ class LiveTradingDaemon:
         return time(sh, sm) <= t <= time(eh, em)
 
     async def _check_early_event_wakeup(self, now_ist: datetime) -> bool:
-        """Fast 60s check for NIFTY/BANKNIFTY ORB/PDH/PDL break or RVOL spike between 15m bars."""
+        """Fast 60s check for NIFTY/BANKNIFTY ORB/PDH/PDL break or RVOL spike between 15m bars.
+
+        AI engine only: the rules playbook was backtested on 15-minute decision closes, so
+        off-schedule decisions would be untested entries."""
+        if self.config.runtime.decision_engine == "rules":
+            return False
         if not self.config.runtime.enable_event_wakeups or not self._in_entry_window(now_ist):
             return False
         t = now_ist.timetz().replace(tzinfo=None)
@@ -469,13 +519,21 @@ class LiveTradingDaemon:
                 except Exception as exc:
                     logger.warning("Telegram poll failed: %s", exc)
 
-            if tick % 6 == 0:
+            if tick % 6 == 0 and self._in_alert_window(now_ist):
                 try:
                     await self.orchestrator.check_advisory_alerts(now_ist)
                 except Exception as exc:
                     logger.warning("Advisory alert check failed: %s", exc)
 
+            self._due_decision_time = None
             should_run_cycle = self._is_15m_close_slot(now_ist)
+            decide_at = self._due_decision_time or now_ist
+            if decide_at != now_ist:
+                logger.warning(
+                    "Decision slot %s is %ds late (restart or slow cycle); deciding on its bars",
+                    decide_at.strftime("%H:%M"),
+                    int((now_ist - decide_at).total_seconds()),
+                )
             if not should_run_cycle and tick % 12 == 6:
                 try:
                     should_run_cycle = await self._check_early_event_wakeup(now_ist)
@@ -484,8 +542,14 @@ class LiveTradingDaemon:
 
             if should_run_cycle:
                 try:
-                    await self.orchestrator.run_decision_cycle(
-                        now_ist=now_ist, render_charts=False
+                    res = await self.orchestrator.run_decision_cycle(
+                        now_ist=decide_at, render_charts=False
+                    )
+                    logger.info(
+                        "Decision cycle %s: %d advisory(ies) sent%s",
+                        decide_at.strftime("%H:%M"),
+                        len(getattr(res, "advisories", []) or []),
+                        ("; " + " | ".join(res.notes)) if getattr(res, "notes", None) else "",
                     )
                 except Exception as exc:
                     logger.warning("Decision cycle failed: %s", exc)

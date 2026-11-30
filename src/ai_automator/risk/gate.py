@@ -260,6 +260,25 @@ class RiskGate:
             lots_cap=plan.lots_cap,
             size_multiplier=effective_size_mult,
         )
+        one_lot_cap = col.total_effective_capital_inr * (
+            self.risk_cfg.min_one_lot_max_risk_pct / 100.0
+        )
+        if (
+            approved_lots < 1
+            and 0 < risk_per_lot <= one_lot_cap
+            and plan.estimated_margin_per_lot_inr <= col.headroom_margin_inr
+        ):
+            approved_lots = 1
+            max_loss_cap = round(risk_per_lot, 2)
+            est_margin = round(plan.estimated_margin_per_lot_inr, 2)
+            budget = col.total_effective_capital_inr * (
+                self.risk_cfg.max_risk_per_trade_pct / 100.0
+            ) * effective_size_mult
+            warnings.append(
+                f"MIN_LOT: 1 lot risks INR {risk_per_lot:.0f}, above this strategy's "
+                f"INR {budget:.0f} budget (capped at "
+                f"{self.risk_cfg.min_one_lot_max_risk_pct:g}% of capital)"
+            )
         if risk_per_lot > 0 and approved_lots < 1:
             reasons.append(
                 "Insufficient risk budget or collateral headroom for even 1 lot "

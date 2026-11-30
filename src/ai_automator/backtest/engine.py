@@ -294,6 +294,15 @@ def _pick(rows: pd.DataFrame, strike: float, direction: int) -> pd.Series | None
     return rows.iloc[0] if not rows.empty else None
 
 
+def _opt_delta(row: pd.Series) -> float | None:
+    val = row.get("delta") if hasattr(row, "get") else None
+    try:
+        out = float(val) if val is not None else None
+    except (TypeError, ValueError):
+        return None
+    return out if out is not None and math.isfinite(out) else None
+
+
 def build_plan_from_intent(
     intent: TradeIntent, chain: pd.DataFrame, fill_time: pd.Timestamp
 ) -> TradePlan | None:
@@ -332,6 +341,7 @@ def build_plan_from_intent(
             reference_price=round((float(row["bid"]) + float(row["ask"])) / 2, 2),
             bid=float(row["bid"]),
             ask=float(row["ask"]),
+            delta=_opt_delta(row),
         )
 
     legs: list[TradeLeg] = []

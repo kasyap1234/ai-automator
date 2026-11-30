@@ -118,6 +118,9 @@ class RiskConfig(BaseModel):
     # stops inside 1x ATR(15m) get wicked out and sub-2R targets cap winners too early.
     min_stop_atr_mult: float = Field(default=1.0, ge=0.0, le=5.0)
     min_target_r: float = Field(default=2.0, ge=0.0, le=10.0)
+    # Small accounts: when a strategy's weighted budget cannot afford one lot, still approve
+    # 1 lot if that lot's max loss is <= this % of capital (0 = off, the backtested behaviour)
+    min_one_lot_max_risk_pct: float = Field(default=0.0, ge=0.0, le=10.0)
 
     @model_validator(mode="after")
     def _validate_windows(self) -> RiskConfig:
@@ -173,6 +176,9 @@ class RuntimeConfig(BaseModel):
     decision_engine: Literal["ai", "rules"] = "ai"
     rules_symbols: list[str] = Field(default_factory=lambda: ["NIFTY", "BANKNIFTY"])
     rules_strategies: list[str] | None = None  # None = playbook defaults
+    # live daemon: also record rules_symbols candles + chains for later backtests
+    record_sessions: bool = False
+    record_interval_seconds: int = Field(default=300, ge=60, le=3600)
     enable_final_synthesis: bool = True
     bypass_screener: bool = False
     enable_live_context: bool = True

@@ -147,6 +147,17 @@ async def test_live_trading_daemon_survives_failed_startup_and_skips_weekend() -
     # Outside configured entry window (default 09:30-14:30) should not invoke AI
     assert daemon._is_15m_close_slot(datetime(2026, 11, 26, 9, 15, tzinfo=IST)) is False
     assert daemon._is_15m_close_slot(datetime(2026, 11, 26, 14, 45, tzinfo=IST)) is False
-    # Thursday 10:00 IST triggers once per slot
-    assert daemon._is_15m_close_slot(datetime(2026, 11, 26, 10, 0, tzinfo=IST)) is True
-    assert daemon._is_15m_close_slot(datetime(2026, 11, 26, 10, 0, tzinfo=IST)) is False
+    # Thursday 10:00 IST triggers once per slot, after the bar has settled
+    assert daemon._is_15m_close_slot(datetime(2026, 11, 26, 10, 0, 5, tzinfo=IST)) is False
+    assert daemon._is_15m_close_slot(datetime(2026, 11, 26, 10, 0, 25, tzinfo=IST)) is True
+    assert daemon._is_15m_close_slot(datetime(2026, 11, 26, 10, 0, 30, tzinfo=IST)) is False
+    # a slot delayed by a slow cycle / restart still runs once, decided as of its boundary
+    assert daemon._is_15m_close_slot(datetime(2026, 11, 26, 10, 17, 0, tzinfo=IST)) is True
+    assert daemon._due_decision_time == datetime(2026, 11, 26, 10, 15, 20, tzinfo=IST)
+    assert daemon._is_15m_close_slot(datetime(2026, 11, 26, 10, 35, 47, tzinfo=IST)) is True
+    assert daemon._due_decision_time == datetime(2026, 11, 26, 10, 30, 20, tzinfo=IST)
+    # ...but not once the next slot is about due
+    assert daemon._is_15m_close_slot(datetime(2026, 11, 26, 10, 59, 30, tzinfo=IST)) is False
+    # on time: decided at the real clock
+    assert daemon._is_15m_close_slot(datetime(2026, 11, 26, 11, 15, 25, tzinfo=IST)) is True
+    assert daemon._due_decision_time == datetime(2026, 11, 26, 11, 15, 25, tzinfo=IST)

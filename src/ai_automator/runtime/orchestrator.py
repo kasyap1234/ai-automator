@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import date, datetime
 from typing import Any
 
@@ -13,7 +14,7 @@ from ai_automator.agents.tools import ResearchToolbox
 from ai_automator.config import AppConfig
 from ai_automator.data.events import EventCalendar
 from ai_automator.data.live_context import LiveContextFetcher
-from ai_automator.data.provider import MarketDataProvider
+from ai_automator.data.provider import IST, MarketDataProvider
 from ai_automator.execution_models import (
     AccountMarginSnapshot,
     ActivePosition,
@@ -25,6 +26,9 @@ from ai_automator.interfaces.telegram import (
     AlertNotifier,
     NullNotifier,
     StrategyAdvisory,
+    entry_cash_per_unit,
+    legs_quantity,
+    net_delta_per_unit,
 )
 from ai_automator.risk.gate import RiskGate
 from ai_automator.risk.levels import enforce_plan_levels
@@ -32,8 +36,14 @@ from ai_automator.risk.state_store import RiskStateStore
 from ai_automator.runtime.advisory_tracker import AdvisoryAlert, AdvisoryTracker
 from ai_automator.runtime.watchdog import FeedWatchdog
 from ai_automator.scanner.engine import FnOScannerEngine
-from ai_automator.strategies.live_engine import RulesDecisionEngine, events_from_calendar
+from ai_automator.strategies.live_engine import (
+    RulesDecisionEngine,
+    _closed_only,
+    events_from_calendar,
+)
 from ai_automator.strategies.playbook import PlaybookParams, book_of
+
+logger = logging.getLogger(__name__)
 
 INDEX_SYMBOLS = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"}
 
@@ -102,6 +112,7 @@ class TradingEngineOrchestrator:
                 events=events_from_calendar(EventCalendar.from_yaml(config.storage.events_path)),
             )
         self.paused_entries: bool = False
+        self._unsent_alerts: list[AdvisoryAlert] = []
         self._session_date: date | None = None
         self._session_memory: list[dict[str, Any]] = []
         self._flow_snapshots: dict[str, list[dict[str, Any]]] = {}
@@ -218,16 +229,19 @@ class TradingEngineOrchestrator:
         if len(self._session_memory) > 12:
             self._session_memory = self._session_memory[-12:]
 
-    def _get_account_snapshot(self, now_ist: datetime) -> AccountMarginSnapshot:
+    def _get_account_snapshot(
+        self, now_ist: datetime, positions: list[ActivePosition] | None = None
+    ) -> AccountMarginSnapshot:
         if self._account_snapshot is not None:
             return self._account_snapshot
         col_total = self.config.upstox.paper_collateral_inr
+        used = sum(p.margin_used_inr for p in positions or [] if p.status == "OPEN")
         return AccountMarginSnapshot(
             timestamp=now_ist,
             cash_balance_inr=self.config.upstox.paper_cash_inr,
             liquidbees_value_inr=col_total * self.config.collateral.liquidbees_pct,
             niftybees_value_inr=col_total * self.config.collateral.niftybees_pct,
-            utilized_margin_inr=0.0,
+            utilized_margin_inr=used,
         )
 
     async def startup_check(self, now_ist: datetime | None = None) -> bool:
@@ -235,9 +249,23 @@ class TradingEngineOrchestrator:
         if not feed_ok:
             await self.notifier.send_alert(
                 "Startup Feed Warning",
-                "Market data provider ping failed during startup check.",
+                "Market data ping failed at startup (check the Upstox access token in the "
+                "environment). Will keep retrying.",
                 urgent=True,
             )
+            return feed_ok
+        rt = self.config.runtime
+        today = (now_ist or datetime.now(tz=IST)).date()
+        stale = self.advisory_tracker.close_stale_intraday(today)
+        if stale:
+            logger.info("Closed %d stale intraday advisories from earlier days", stale)
+        open_n = len(self.advisory_tracker.get_open_tracked())
+        await self.notifier.send_alert(
+            "Advisory daemon online",
+            f"Feed OK | engine `{rt.decision_engine}` | symbols "
+            f"`{', '.join(rt.rules_symbols)}` | open tracked advisories: `{open_n}`",
+            urgent=False,
+        )
         return feed_ok
 
     async def check_watchdog(self, now_ist: datetime) -> None:
@@ -246,32 +274,92 @@ class TradingEngineOrchestrator:
             urgent = event.kind == "FEED_DISCONNECTED" or "FAILED" in event.message
             await self.notifier.send_alert(event.kind, event.message, urgent=urgent)
 
+    async def _deliver_alert(self, alert: AdvisoryAlert) -> bool:
+        try:
+            await self.notifier.send_alert(alert.title, alert.body, urgent=alert.urgent)
+            return True
+        except Exception as exc:
+            logger.error("Failed to deliver alert %r (will retry): %s", alert.title, exc)
+            return False
+
+    def _record_close_in_risk_state(self, alert: AdvisoryAlert, now_ist: datetime) -> None:
+        """Feed a tracked exit into the daily risk state so cooldowns, attempts/day and the
+        consecutive-loss pause/size cut work live as in the backtest. Advisory mode has no fill
+        P&L, so only the sign is recorded (+/-1 INR): the INR kill switch is not driven by
+        estimates."""
+        adv = self.advisory_tracker.get_advisory(alert.advisory_id)
+        if adv is None or adv.verdict_label != "TAKE_TRADE":
+            return
+        sign = 1.0 if adv.estimated_r > 0.1 else (-1.0 if adv.estimated_r < -0.1 else 0.0)
+        state = self.risk_store.load_daily_state(now_ist.date())
+        state = self.risk_gate.record_trade_closed(
+            state,
+            adv.underlying,
+            sign,
+            adv.exit_reason in AdvisoryTracker.STOP_REASONS,
+            now_ist,
+        )
+        self.risk_store.save_daily_state(state)
+
     async def check_advisory_alerts(self, now_ist: datetime) -> list[AdvisoryAlert]:
-        """Monitor open tracked advisories for SL / 60% Trail / Target / EOD Telegram alerts."""
+        """Monitor open tracked advisories for SL / Target / premium / time / EOD alerts."""
+        if self.rules_engine is not None:
+            # roll the day first so stops recorded now survive the next decision cycle
+            self._rehydrate_rules_memory(now_ist)
+        if self._unsent_alerts:
+            pending, self._unsent_alerts = self._unsent_alerts, []
+            for alert in pending:
+                if not await self._deliver_alert(alert):
+                    self._unsent_alerts.append(alert)
         open_tracked = self.advisory_tracker.get_open_tracked(trading_date=now_ist.date())
         if not open_tracked:
             return []
         meta = {a.advisory_id: (a.strategy, a.direction) for a in open_tracked}
         spot_by_sym: dict[str, float] = {}
         for sym in {a.underlying for a in open_tracked}:
-            for tf in ("5m", "15m"):
-                try:
-                    df = await self.provider.get_candles(sym, tf, limit=2, as_of=now_ist)
-                    if not df.empty:
-                        spot_by_sym[sym] = float(df["close"].iloc[-1])
-                        break
-                except Exception:
-                    continue
+            # judge spot exits on CLOSED 5m bars from TODAY (the backtest's bar-close rule);
+            # never on yesterday's close when the intraday feed is down or not yet open
+            try:
+                df = await self.provider.get_candles(sym, "5m", limit=3, as_of=now_ist)
+            except Exception as exc:
+                logger.warning("Spot for %s unavailable: %s", sym, exc)
+                continue
+            df = _closed_only(df, "5m", now_ist) if not df.empty else df
+            if not df.empty and df.index[-1].date() == now_ist.date():
+                spot_by_sym[sym] = float(df["close"].iloc[-1])
+        leg_quotes: dict[str, Any] = {}
+        symbols = sorted(
+            {
+                leg["symbol"]
+                for a in open_tracked  # every structure: exit alerts carry money P&L
+                if a.legs and a.underlying in spot_by_sym
+                for leg in a.legs
+            }
+        )
+        get_quotes = getattr(self.provider, "get_quotes", None)
+        if symbols and get_quotes is not None:
+            try:
+                leg_quotes = await get_quotes(symbols)
+            except Exception as exc:
+                logger.warning("Option leg quotes failed (premium exits skipped): %s", exc)
         alerts = self.advisory_tracker.evaluate_live_alerts(
             spot_by_symbol=spot_by_sym,
             now_ist=now_ist,
             squareoff_ist=self.config.risk.auto_squareoff_ist,
+            leg_quotes=leg_quotes,
         )
         for alert in alerts:
-            await self.notifier.send_alert(alert.title, alert.body, urgent=alert.urgent)
             strategy, direction = meta.get(alert.advisory_id, ("", ""))
-            if self.rules_engine is not None and strategy and alert.title.startswith("EXIT ALERT"):
+            is_stop = alert.title.startswith(("EXIT ALERT", "TRAIL STOP HIT"))
+            if self.rules_engine is not None and strategy and is_stop:
                 self.rules_engine.record_stop(alert.underlying, strategy, direction)
+            if not alert.title.startswith("TRAIL ALERT"):  # trail alerts do not close
+                try:
+                    self._record_close_in_risk_state(alert, now_ist)
+                except Exception as exc:
+                    logger.warning("Risk-state update failed: %s", exc)
+            if not await self._deliver_alert(alert):
+                self._unsent_alerts.append(alert)
         return alerts
 
     def _tracked_as_positions(self, now_ist: datetime) -> list[ActivePosition]:
@@ -289,8 +377,8 @@ class TradingEngineOrchestrator:
                         action=TradeAction(a.action),
                         direction=PositionDirection(a.direction),
                         lots=max(1, a.approved_lots),
-                        max_loss_cap_inr=1.0,
-                        margin_used_inr=0.0,
+                        max_loss_cap_inr=max(1.0, a.max_loss_cap_inr),
+                        margin_used_inr=a.estimated_margin_inr,
                         opened_at=a.created_at,
                         product="NRML" if a.product == "NRML" else "MIS",
                         book=book_of(a.strategy) if a.strategy else "",
@@ -299,6 +387,69 @@ class TradingEngineOrchestrator:
             except ValueError:
                 continue
         return out
+
+    @staticmethod
+    def _entry_credit(plan) -> float | None:
+        """Per-unit credit a market-order entry would collect (sell at bid, buy at ask)."""
+        if plan.action not in {
+            TradeAction.CREDIT_SPREAD,
+            TradeAction.IRON_CONDOR,
+            TradeAction.IRON_FLY,
+        }:
+            return None
+        credit = 0.0
+        for leg in plan.legs:
+            bid = leg.bid if leg.bid is not None and leg.bid > 0 else leg.reference_price
+            ask = leg.ask if leg.ask is not None and leg.ask > 0 else leg.reference_price
+            credit += (bid if leg.side.value == "SELL" else -ask) * leg.ratio
+        return round(credit, 2) if credit > 0 else None
+
+    def _rehydrate_rules_memory(self, now_ist: datetime) -> None:
+        """After a restart, rebuild today's one-shot / stopped-out memory from the tracker."""
+        assert self.rules_engine is not None
+        if self.rules_engine._day == now_ist.date():
+            return
+        self.rules_engine._roll_day(now_ist)
+        for a in self.advisory_tracker.get_day_history(now_ist.date()):
+            if a.strategy:
+                self.rules_engine.record_fired(a.underlying, a.strategy)
+        # stops by EXIT date: a positional trade opened earlier and stopped today counts
+        for a in self.advisory_tracker.get_stops_on(now_ist.date()):
+            if a.strategy:
+                self.rules_engine.record_stop(a.underlying, a.strategy, a.direction)
+
+    @staticmethod
+    def _delta_pnl_at_levels(
+        advisory: StrategyAdvisory, spot: float, lots: int
+    ) -> tuple[float | None, float | None]:
+        """First-order money P&L if spot jumps to the stop / target today: net leg delta x
+        spot move x quantity, minus the bid-ask paid on entry. Directional structures only."""
+        legs = advisory.legs
+        nd = net_delta_per_unit(legs) if legs else None
+        qty = legs_quantity(legs, lots)
+        if nd is None or qty <= 0 or spot <= 0 or advisory.direction == "NEUTRAL":
+            return None, None
+        cash = entry_cash_per_unit(legs)
+        mid = -sum(
+            (1 if leg["side"] == "BUY" else -1)
+            * (float(leg.get("bid") or 0) + float(leg.get("ask") or 0))
+            / 2
+            * int(leg.get("ratio", 1) or 1)
+            for leg in legs
+        )
+        slip = (cash - mid) if cash is not None else 0.0  # <= 0: half the spread, each leg
+        stop = advisory.invalidation_low if advisory.direction == "BULLISH" else (
+            advisory.invalidation_high
+        )
+        tgt = advisory.target_price
+
+        def at(level: float | None) -> float | None:
+            if level is None:
+                return None
+            # exit also crosses the spread, so pay the entry slippage twice
+            return round((nd * (level - spot) + 2 * slip) * qty, 0)
+
+        return at(stop), at(tgt)
 
     @staticmethod
     def _exit_plan_text(intent) -> str:
@@ -329,6 +480,7 @@ class TradingEngineOrchestrator:
         """Deterministic playbook cycle: rules -> checklist -> RiskGate -> Telegram advisory."""
         assert self.rules_engine is not None
         notes: list[str] = []
+        self._rehydrate_rules_memory(now_ist)
         daily_state = self.risk_store.load_daily_state(now_ist.date())
         positions = self.risk_store.get_open_positions() + self._tracked_as_positions(now_ist)
         proposals = await self.rules_engine.propose(now_ist, self.config.runtime.rules_symbols)
@@ -350,7 +502,7 @@ class TradingEngineOrchestrator:
                 continue
             verdict = self.risk_gate.evaluate_entry(
                 plan=rp.plan,
-                account=self._get_account_snapshot(now_ist),
+                account=self._get_account_snapshot(now_ist, positions),
                 state=daily_state,
                 active_positions=positions,
                 now_ist=now_ist,
@@ -387,6 +539,7 @@ class TradingEngineOrchestrator:
                 counter_argument=(
                     "All 4 checks passed (event, MTF trend, OI wall room, repeat failure)"
                 ),
+                risk_flags=[w for w in verdict.warnings if w.startswith("MIN_LOT")],
                 final_decision_rationale=f"Rules playbook {it.strategy}",
                 product=product,
                 strategy=it.strategy,
@@ -394,15 +547,48 @@ class TradingEngineOrchestrator:
                 exit_plan=self._exit_plan_text(it),
                 max_hold_days=it.max_hold_days if it.holding == "swing" else None,
                 exit_days_before_expiry=it.exit_days_before_expiry,
+                legs=[
+                    {
+                        "symbol": leg.symbol,
+                        "side": leg.side.value,
+                        "option_type": leg.option_type.value,
+                        "strike": leg.strike,
+                        "bid": leg.bid,
+                        "ask": leg.ask,
+                        "ratio": leg.ratio,
+                        "lot_size": leg.lot_size,
+                        "delta": leg.delta,
+                    }
+                    for leg in plan.legs
+                ],
+                entry_credit=self._entry_credit(plan),
+                premium_target_pct=it.premium_target_pct,
+                premium_stop_mult=it.premium_stop_mult,
             )
-            await self.notifier.send_strategy_advisory(advisory)
-            self.advisory_tracker.record_advisory(
+            stop_pnl, target_pnl = self._delta_pnl_at_levels(
+                advisory, rp.context.spot, verdict.approved_lots
+            )
+            advisory = advisory.model_copy(
+                update={"est_pnl_at_stop_inr": stop_pnl, "est_pnl_at_target_inr": target_pnl}
+            )
+            try:
+                await self.notifier.send_strategy_advisory(advisory)
+            except Exception as exc:
+                # not recorded -> the setup is re-evaluated (and re-sent) next cycle
+                logger.error(
+                    "Failed to deliver %s %s advisory: %s", it.underlying, it.strategy, exc
+                )
+                notes.append(f"{it.underlying} {it.strategy}: Telegram delivery failed")
+                continue
+            adv_id = self.advisory_tracker.record_advisory(
                 advisory,
                 entry_spot=rp.context.spot,
                 auto_track=self.config.runtime.auto_track_advisories,
             )
             self.rules_engine.record_fired(it.underlying, it.strategy)
-            positions = positions + self._tracked_as_positions(now_ist)[-1:]
+            positions = positions + [
+                p for p in self._tracked_as_positions(now_ist) if p.plan_id == f"ADV-{adv_id}"
+            ]
             advisories.append(advisory)
         return CycleResult(
             timestamp=now_ist, risk_verdict=last_verdict, advisories=advisories, notes=notes

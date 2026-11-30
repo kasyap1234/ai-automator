@@ -90,6 +90,12 @@ async def test_telegram_notifier_auth_and_commands() -> None:
     # Authorized /pause command
     res_pause = await notifier.handle_incoming("999001", "/pause", {"pause": lambda: "paused"})
     assert res_pause == "paused"
+    # group chats (negative ids) address commands as /cmd@BotName
+    group = TelegramNotifier(TelegramConfig(enabled=True), bot_token="t", chat_id="-1001234")
+    assert (
+        await group.handle_incoming(-1001234, "/pause@MyAlertsBot", {"pause": lambda: "ok"}) == "ok"
+    )
+    await group.close()
     await client.aclose()
 
 
@@ -160,9 +166,7 @@ async def test_telegram_strategy_advisory_formatting_and_dispatch(tmp_path: Path
         final_decision_rationale="Standing down after counter-argument",
     )
     await notifier.send_strategy_advisory(no_trade_adv)
-    assert any(
-        path.endswith("/sendMessage") and "NO TRADE" in body for path, body in requests_seen
-    )
+    assert any(path.endswith("/sendMessage") and "NO TRADE" in body for path, body in requests_seen)
     await client.aclose()
 
 
@@ -239,9 +243,7 @@ async def test_orchestrator_advisory_mode_broadcasts_debate_without_executing(
     # Verify session memory recorded cycle 1 and feeds into cycle 2 prompts
     await orch1.run_decision_cycle(now_ist=as_of + timedelta(minutes=15), render_charts=False)
     assert len(orch1._session_memory) == 2
-    second_cycle_trader_calls = [
-        c for c in mock_take.calls if c.response_model is TraderProposal
-    ]
+    second_cycle_trader_calls = [c for c in mock_take.calls if c.response_model is TraderProposal]
     assert len(second_cycle_trader_calls) == 2
     assert "TAKE_TRADE" in second_cycle_trader_calls[1].user_prompt
 

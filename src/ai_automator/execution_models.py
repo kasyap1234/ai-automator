@@ -73,6 +73,7 @@ class TradeLeg(BaseModel):
     reference_price: float = Field(gt=0)
     bid: float = Field(default=0.0, ge=0)
     ask: float = Field(default=0.0, ge=0)
+    delta: float | None = None  # per-unit option delta at entry (alerts: est. P&L at stop)
 
 
 class TradePlan(BaseModel):

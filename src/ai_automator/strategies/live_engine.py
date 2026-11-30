@@ -6,6 +6,7 @@ path as the backtester, so live advisories are the strategies that were tested.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import date, datetime
 
@@ -24,6 +25,8 @@ from ai_automator.strategies.playbook import (
 )
 
 _TF_MIN = {"5m": 5, "15m": 15, "1h": 60}
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -117,7 +120,7 @@ class RulesDecisionEngine:
             if e > now.date()
         ]
         snaps = []
-        for exp in self._expiries_to_fetch(sorted(expiries), now):
+        for exp in self._expiries_to_fetch(sorted(expiries), now, self._min_dtes()):
             snap = await self.provider.get_option_chain(symbol, exp, as_of=now)
             if snap is not None:
                 snaps.append(snap)
@@ -136,13 +139,32 @@ class RulesDecisionEngine:
         )
         return ctx, chain
 
+    def _min_dtes(self) -> tuple[int, ...]:
+        """Minimum days-to-expiry the positional strategies select (the backtest sees every
+        listed expiry, so live must fetch the first expiry at or beyond each of these)."""
+        p = self.params
+        return tuple(
+            sorted(
+                {
+                    7,
+                    25,
+                    p.pp_dte[0],
+                    p.bc_dte[0],
+                    p.mc_dte[0],
+                    max(p.st_expiry_min_dte, p.st_min_dte),
+                }
+            )
+        )
+
     @staticmethod
-    def _expiries_to_fetch(expiries: list[date], now: datetime) -> list[date]:
-        """Nearest two always; near the close also the first >=7d and >=25d expiries, which the
-        positional regime strategies (PANIC_PUT, MONTHLY_CONDOR) trade."""
+    def _expiries_to_fetch(
+        expiries: list[date], now: datetime, min_dtes: tuple[int, ...] = (7, 10, 25)
+    ) -> list[date]:
+        """Nearest two always; near the close also the first expiry at/after each positional
+        minimum DTE (PANIC_PUT >=7d, SWING_TREND >=10d, MONTHLY_CONDOR >=25d)."""
         picks = list(expiries[:2])
         if now.hour * 60 + now.minute >= 14 * 60 + 30:
-            for lo in (7, 25):
+            for lo in min_dtes:
                 nxt = next((e for e in expiries if (e - now.date()).days >= lo), None)
                 if nxt is not None and nxt not in picks:
                     picks.append(nxt)
@@ -153,14 +175,19 @@ class RulesDecisionEngine:
         out: list[RulesProposal] = []
         try:
             benchmark = await self._benchmark_change(now)
-        except Exception:
+        except Exception as exc:
+            logger.warning("Benchmark change unavailable: %s", exc)
             benchmark = None
         for sym in symbols:
             try:
                 ctx, chain = await self._context(sym, now, benchmark)
-            except Exception:
+            except Exception as exc:
+                logger.warning("Rules context for %s failed: %s", sym, exc)
                 continue
             if ctx is None or chain.empty:
+                logger.info(
+                    "%s: no context (%s)", sym, "no option chain" if ctx else "no closed bars today"
+                )
                 continue
             for intent, violations in generate_intents(ctx, self.memory, self.params, self.events):
                 plan = None

@@ -197,7 +197,7 @@ def test_build_plan_debit_spread_and_iron_condor() -> None:
     ((debit, _),) = generate_intents(_ctx(), DayMemory(), ONLY("TREND_ORB"))
     plan = build_plan_from_intent(debit, _chain(), t)
     assert plan.action == TradeAction.DEBIT_SPREAD
-    assert [leg.strike for leg in plan.legs] == [24_200.0, 24_600.0]  # ATM / +8 strikes
+    assert [leg.strike for leg in plan.legs] == [24_200.0, 24_400.0]  # ATM / +4 strikes
 
     ctx = _ctx(minutes_since_open=335, d_trend=0, dte=3)
     ((condor, _),) = generate_intents(ctx, DayMemory(), ONLY("SWING_CREDIT"))

@@ -88,11 +88,12 @@ class PlaybookParams:
     # Off by default after backtests: RANGE_CONDOR (too little intraday theta; lost on trend
     # days), GAP_FADE (lost in both halves on indices) and SWING_REVERSION (lost in both
     # halves of the 2.4-year NSE bhavcopy test). Code kept for re-testing.
+    # Intraday TREND_ORB / TREND_PULLBACK / RANGE_FADE / RS_MOMENTUM off since 2026-11-30:
+    # on the Jul-Nov 2026 intraday data every stop/width/expiry variant lost Jul 29-Sep 24 and
+    # Nov 21-27 (NIFTY+BANKNIFTY) and Jul 29-Sep 24 (FINNIFTY); only Sep 25-Nov 20 was green.
+    # A 29-DTE wide spread also moves only ~0.13x spot intraday, so wins and losses are tiny
+    # next to charges. Re-enable via runtime.rules_strategies once re-tested on more data.
     enabled: tuple[str, ...] = (
-        "TREND_ORB",
-        "TREND_PULLBACK",
-        "RANGE_FADE",
-        "RS_MOMENTUM",
         "SWING_CREDIT",
         "SWING_TREND",
         "MONTHLY_CONDOR",
@@ -100,7 +101,14 @@ class PlaybookParams:
     )
     target_r: float = 2.0
     min_stop_atr: float = 1.0
-    trend_width_steps: int = 8
+    # Intraday strategies only on the indices they were backtested on (Jul-Nov 2026 5m data
+    # exists for NIFTY, BANKNIFTY, FINNIFTY; never MIDCPNIFTY). None = every rules symbol.
+    intraday_symbols: tuple[str, ...] | None = ("NIFTY", "BANKNIFTY", "FINNIFTY")
+    # minimum days to expiry for intraday debit spreads (0 = nearest listed expiry)
+    intraday_min_dte: int = 0
+    # 4 strikes (not 8) and an ORB stop at the far side of the range (not the midpoint) lost
+    # less in both losing periods of the Jul-Nov 2026 test, with half the drawdown
+    trend_width_steps: int = 4
     # regime split on recent realised range vs 20d baseline and today's behaviour
     trend_vol_ratio_min: float = 0.9
     range_vol_ratio_max: float = 1.1
@@ -110,6 +118,7 @@ class PlaybookParams:
     # TREND_ORB
     orb_last_entry_min: int = 75  # minutes after 09:15 (10:30); later ORB entries were flat
     orb_break_atr: float = 0.15
+    orb_stop_frac: float = 1.0  # structural stop inside the opening range: 0.5 mid, 1.0 far side
     # TREND_PULLBACK
     pb_first_entry_min: int = 120  # 11:15
     pb_last_entry_min: int = 285  # 14:00
@@ -278,8 +287,11 @@ def _trend_orb(ctx: MarketContext, p: PlaybookParams) -> TradeIntent | None:
     if not (up or dn):
         return None
     direction = BULL if up else BEAR
-    mid = (ctx.orb_high + ctx.orb_low) / 2.0
-    stop, target = _directional_levels(ctx, direction, mid, p)
+    rng = ctx.orb_high - ctx.orb_low
+    structural = (
+        ctx.orb_high - p.orb_stop_frac * rng if up else ctx.orb_low + p.orb_stop_frac * rng
+    )
+    stop, target = _directional_levels(ctx, direction, structural, p)
     return TradeIntent(
         strategy="TREND_ORB",
         underlying=ctx.symbol,
@@ -794,6 +806,15 @@ STRATEGIES = {
     "RS_MOMENTUM": _rs_momentum,
 }
 
+INTRADAY = {
+    "TREND_ORB",
+    "TREND_PULLBACK",
+    "RANGE_FADE",
+    "RANGE_CONDOR",
+    "GAP_FADE",
+    "RS_MOMENTUM",
+}
+
 # Contrarian by design: buying into a downtrend (or selling into an uptrend) is the thesis,
 # so checklist C2 ("fighting both the daily and hourly trend") does not apply to them.
 CONTRARIAN = {"PANIC_PUT"}
@@ -870,11 +891,19 @@ def generate_intents(
     out: list[tuple[TradeIntent, list[str]]] = []
     for name in p.enabled:
         fn = STRATEGIES[name]
+        if (
+            p.intraday_symbols is not None
+            and name in INTRADAY
+            and ctx.symbol not in p.intraday_symbols
+        ):
+            continue
         if name in ONE_SHOT_PER_DAY and memory.fired.get((ctx.symbol, name), 0) >= 1:
             continue
         intent = fn(ctx, p)
         if intent is None:
             continue
+        if name in INTRADAY and p.intraday_min_dte > intent.min_expiry_dte:
+            intent = replace(intent, min_expiry_dte=p.intraday_min_dte)
         scale = dict(p.size_scales).get(name)
         if scale is not None:
             intent = replace(intent, size_scale=intent.size_scale * scale)
