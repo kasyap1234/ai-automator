@@ -103,6 +103,12 @@ def test_checklist_blocks_fighting_both_trends_wall_and_repeat_failure() -> None
         v.startswith("C3")
         for v in checklist_violations(intent, _ctx(call_wall=24_210.0), DayMemory(), None, p)
     )
+    # C3 is keyed on an explicit set, not the "TREND" name prefix
+    renamed = replace(intent, strategy="TREND_SOMETHING_NEW")
+    assert not any(
+        v.startswith("C3")
+        for v in checklist_violations(renamed, _ctx(call_wall=24_210.0), DayMemory(), None, p)
+    )
     # C4: same setup already stopped out today
     mem = DayMemory(stopped={("NIFTY", "TREND_ORB", "BULLISH")})
     assert any(v.startswith("C4") for v in checklist_violations(intent, _ctx(), mem, None, p))

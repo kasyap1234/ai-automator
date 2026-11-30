@@ -39,6 +39,9 @@ REGIME_PREMIUM_BOOKS = {
 # breakout ensemble members: one directional book each, so lookbacks can stack on a trend
 TREND_LOOKBACKS = {"SWING_TREND": 20, "SWING_TREND_10": 10, "SWING_TREND_55": 55}
 POSITIONAL_DIRECTIONAL = set(TREND_LOOKBACKS)
+# checklist C3 (OI wall room) applies to these intraday trend trades only; an explicit set so a
+# new strategy is never vetoed just because its name happens to start with "TREND"
+OI_WALL_CHECKED = frozenset({"TREND_ORB", "TREND_PULLBACK"})
 # crash continuation put spread: its own directional book beside SWING_TREND
 CRASH_BOOK = {"CRASH_PUT": "directional_c"}
 
@@ -968,7 +971,7 @@ def checklist_violations(
     if not contrarian and intent.direction == BEAR and ctx.d_trend > 0 and ctx.h1_trend > 0:
         out.append("C2 short against both 1d and 1h uptrend")
     # C3 OI wall leaves < wall_room_r of room (trend trades only; fades target TWAP)
-    if intent.strategy.startswith("TREND"):
+    if intent.strategy in OI_WALL_CHECKED:
         if intent.direction == BULL and intent.stop_low is not None and ctx.call_wall:
             risk = ctx.spot - intent.stop_low
             if 0 < ctx.call_wall - ctx.spot < p.wall_room_r * risk:

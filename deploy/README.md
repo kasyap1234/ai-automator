@@ -72,6 +72,10 @@ On start the bot sends **"Advisory daemon online"**. Then on weekdays:
   a restart is still decided, on the bars as of its boundary, until the next slot is due.
   Only the positional (NRML) strategies are enabled (`runtime.rules_strategies`), so entries
   come 14:30 to 15:20; the intraday ones lost in 2 of 3 periods of the Jul-Nov 2026 test.
+  Since 2026-11-30 SWING_CREDIT sells only bull put spreads and condors (no bear call spreads;
+  they lost in 2010-19 and 2020-26), and the risk gate caps what all open structures plus the
+  new one would lose together in a one-way gap (`risk.max_crash_loss_pct`). See
+  `docs/strategy-review-2026-11-30.md`.
 - 09:10 to 15:35 IST: candles + option chains for `rules_symbols` are saved every 5 minutes to
   `data/recordings/live/<date>/` (`runtime.record_sessions`), to re-test intraday ideas later.
 - 09:15 to 15:30 IST: exit alerts for tracked advisories (stop, target, premium target/stop,

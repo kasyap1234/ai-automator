@@ -66,8 +66,9 @@ risk:
   # Crash cap: open structures + the new one may lose at most this % of capital together if
   # the market gaps through every strike on one side (risk/stress.py). A backstop against
   # stacking, not a return lever: on INR 4L (1-lot rule off) 20% almost never binds in
-  # 2010-2026 (6 blocks); 10% cut Jul24-Nov26 from 24.3 to 16.5%/yr without lowering max
-  # drawdown (10.9 -> 11.6%). 0 = off.
+  # 2010-2026; 10% cut Jul24-Nov26 from 24.3 to 16.5%/yr without lowering max drawdown.
+  # With MONTHLY_PUT on (fixed pricing): Jul24-Nov26 max DD 14.8 -> 13.3%, worst day
+  # -24.3k -> -18.3k, return 28.8 -> 27.6%/yr; 2010-24 unchanged. 0 = off.
   max_crash_loss_pct: 20.0
   swing_entry_start_ist: "14:30"  # positional (NRML) entries are decided near the close
   swing_entry_end_ist: "15:20"
@@ -118,7 +119,9 @@ runtime:
   # Positional strategies only (validated 2010-2026). The intraday ones (TREND_ORB,
   # TREND_PULLBACK, RANGE_FADE) lost in 2 of 3 periods of the Jul-Nov 2026 intraday test;
   # add them back here only after re-testing on the sessions recorded below.
-  rules_strategies: ["SWING_CREDIT", "SWING_TREND", "MONTHLY_CONDOR", "PANIC_PUT"]
+  # MONTHLY_PUT (uptrend monthly bull put spread) added 2026-11-30: 2010-19 +89k, 2020-26
+  # +98k, no losing year since 2014; only with the crash cap above (docs/strategy-review-*).
+  rules_strategies: ["SWING_CREDIT", "SWING_TREND", "MONTHLY_CONDOR", "PANIC_PUT", "MONTHLY_PUT"]
   # Save candles + option chains for rules_symbols every 5 min during market hours into
   # <recordings_dir>/live/<date>/ so intraday ideas can be re-tested on all four indices.
   record_sessions: true
