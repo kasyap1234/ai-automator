@@ -142,7 +142,8 @@ def test_range_fade_needs_stretch_rsi_and_reversal_bar() -> None:
 )
 def test_swing_credit_side_follows_daily_trend(d_trend, structure, call, put) -> None:
     ctx = _ctx(minutes_since_open=335, d_trend=d_trend, dte=3)
-    ((intent, _),) = generate_intents(ctx, DayMemory(), ONLY("SWING_CREDIT"))
+    p = replace(ONLY("SWING_CREDIT"), sc_bear_side=True)
+    ((intent, _),) = generate_intents(ctx, DayMemory(), p)
     assert intent.holding == "swing" and intent.structure == structure
     assert (intent.short_call is not None) is call and (intent.short_put is not None) is put
     em = 24_200.0 * 0.15 * np.sqrt(3 / 365)
@@ -152,7 +153,10 @@ def test_swing_credit_side_follows_daily_trend(d_trend, structure, call, put) ->
         assert intent.short_call >= 24_200.0 + 0.8 * em
     # one shot per symbol per day
     mem = DayMemory(fired={("NIFTY", "SWING_CREDIT"): 1})
-    assert generate_intents(ctx, mem, ONLY("SWING_CREDIT")) == []
+    assert generate_intents(ctx, mem, p) == []
+    # default since 2026-11-30: no bear call spreads in a daily downtrend
+    if d_trend < 0:
+        assert generate_intents(ctx, DayMemory(), ONLY("SWING_CREDIT")) == []
 
 
 def test_swing_trend_daily_breakout() -> None:
@@ -461,3 +465,65 @@ def test_live_engine_fetches_monthly_expiry_near_close() -> None:
     assert RulesDecisionEngine._expiries_to_fetch(exps, morning) == exps[:2]
     late = NOW.replace(hour=15, minute=0)
     assert RulesDecisionEngine._expiries_to_fetch(exps, late) == exps  # + >=7d and >=25d
+
+
+def test_review_2026_11_30_switches_and_new_regime_strategies() -> None:
+    late = NOW.replace(hour=15, minute=15)
+    exps = (date(2026, 12, 1), date(2026, 12, 8), date(2026, 12, 29))
+    base = dict(now=late, minutes_since_open=360, expiries=exps, d_atr=200.0)
+    # SWING_TREND long-only: the downside breakout is skipped
+    bear = _ctx(
+        **base, spot=23_300.0, d_high20=24_500.0, d_low20=23_500.0, d_trend=-1, h1_trend=-1
+    )
+    both = replace(PlaybookParams(), enabled=("SWING_TREND",), st_long_only=False)
+    ((st, _),) = generate_intents(bear, DayMemory(), both)
+    assert st.direction == PositionDirection.BEARISH
+    assert generate_intents(bear, DayMemory(), replace(both, st_long_only=True)) == []
+    # SWING_CREDIT without the bear-call side: a daily downtrend sells nothing
+    down = _ctx(minutes_since_open=335, d_trend=-1, dte=3)
+    sc = replace(PlaybookParams(), enabled=("SWING_CREDIT",))
+    assert generate_intents(down, DayMemory(), replace(sc, sc_bear_side=False)) == []
+    assert len(generate_intents(down, DayMemory(), replace(sc, sc_bear_side=True))) == 1
+    # variance-risk-premium gate: IV below realised vol -> no premium sold
+    vrp = replace(sc, vrp_min_ratio=1.0)
+    assert len(generate_intents(_ctx(minutes_since_open=335, dte=3, hv20=12.0), DayMemory(), vrp))
+    assert generate_intents(_ctx(minutes_since_open=335, dte=3, hv20=20.0), DayMemory(), vrp) == []
+    # MONTHLY_PUT: uptrend regime -> bull put spread on the 25-45 DTE expiry, own book
+    up = dict(er20=0.5, sma50=23_800.0, hv20=12.0, hv_pctile=0.5)
+    ((mp, viol),) = generate_intents(_ctx(**base, **up), DayMemory(), ONLY("MONTHLY_PUT"))
+    assert mp.direction == PositionDirection.BULLISH and mp.short_call is None
+    assert mp.short_put < 24_200 and mp.book == "premium_t" and mp.min_expiry_dte == 33
+    assert viol == []
+    rng = dict(er20=0.1, sma50=24_000.0, hv20=12.0, hv_pctile=0.5)
+    assert generate_intents(_ctx(**base, **rng), DayMemory(), ONLY("MONTHLY_PUT")) == []
+    # term-structure IV: strikes priced off the traded expiry's IV when asked
+    ivs = ((date(2026, 12, 1), 30.0), (date(2026, 12, 29), 12.0))
+    ctx = _ctx(**base, **up, expiry_ivs=ivs)
+    ((front, _),) = generate_intents(ctx, DayMemory(), ONLY("MONTHLY_PUT"))
+    term_p = replace(ONLY("MONTHLY_PUT"), rp_term_iv=True)
+    ((term, _),) = generate_intents(ctx, DayMemory(), term_p)
+    assert term.short_put > front.short_put  # lower IV of the traded expiry -> closer strike
+    # CRASH_PUT: high vol, below SMA50, fresh 20d low, red day -> bear put debit spread
+    crash = dict(
+        er20=0.4, sma50=25_000.0, hv20=30.0, hv_pctile=0.9, d_low20=24_300.0,
+        d_high20=25_500.0, day_open=24_400.0, dte=6,
+    )
+    ((cp, _),) = generate_intents(_ctx(**base, **crash), DayMemory(), ONLY("CRASH_PUT"))
+    assert cp.direction == PositionDirection.BEARISH and cp.structure == "debit_spread"
+    assert cp.book == "directional_c" and cp.stop_high == pytest.approx(24_400.0)
+    green = _ctx(**base, **{**crash, "day_open": 24_100.0})
+    assert generate_intents(green, DayMemory(), ONLY("CRASH_PUT")) == []
+
+
+def test_build_context_records_atm_iv_per_expiry() -> None:
+    idx15 = pd.date_range("2026-11-25 09:15", periods=60, freq="15min", tz=IST)
+    bars = dict(open=24_200.0, high=24_210.0, low=24_190.0, close=24_200.0)
+    c15 = pd.DataFrame(bars, index=idx15)
+    now = idx15[-1].to_pydatetime() + timedelta(minutes=15)
+    c5 = c15[c15.index.date == now.date()]
+    chain = pd.concat([_chain(), _chain(expiry="2026-12-29").assign(iv=12.0)])
+    ctx = build_context("NIFTY", now, c5, c15, c15.iloc[:0], c15.iloc[:0], chain)
+    assert ctx is not None
+    assert ctx.iv_for(date(2026, 11, 30)) == pytest.approx(15.0)
+    assert ctx.iv_for(date(2026, 12, 29)) == pytest.approx(12.0)
+    assert ctx.iv_for(date(2027, 1, 26)) is None

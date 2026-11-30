@@ -149,6 +149,7 @@ class RulesDecisionEngine:
                     7,
                     25,
                     p.pp_dte[0],
+                    p.tp_dte[0],
                     p.bc_dte[0],
                     p.mc_dte[0],
                     max(p.st_expiry_min_dte, p.st_min_dte),

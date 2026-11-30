@@ -13,6 +13,11 @@ Approximations (documented, conservative where possible):
 * Bhavcopy has no bid/ask: a half-spread of ``max(0.05, pct * price)`` is modelled around the
   traded price (0.4% indices, 1.5% stocks), doubled for contracts that did not trade that day.
   Contracts that did not trade are never selected for new entries.
+* An untraded contract's bhavcopy close is its last traded close carried forward (99.9% of
+  2010-24 rows, often days old) and it has no open print. Since 2026-11-30 such contracts are
+  re-priced with Black-Scholes at the snapshot spot, using the IV interpolated across that
+  expiry's traded OTM strikes (``model_untraded``); before, a held spread's quiet wing was
+  marked stale, which flattered MONTHLY_CONDOR and let spreads "lose" more than their width.
 * ATM IV is implied from the ATM call/put closes (Black-Scholes, r = 6.5%).
 * Underlying daily high/low/open come from the most-traded future scaled by spot/future close.
 * ``h1_trend`` (last hourly close vs EMA20 of hourly bars, ~3 sessions) is proxied by
@@ -79,6 +84,94 @@ def implied_vol(price: float, spot: float, k: float, t: float, call: bool) -> fl
     return 50.0 * (lo + hi)
 
 
+def _ncdf_v(x: np.ndarray) -> np.ndarray:
+    """Vectorised normal CDF (Abramowitz-Stegun 7.1.26 erf, |error| < 1.5e-7)."""
+    z = np.abs(x) / math.sqrt(2.0)
+    t = 1.0 / (1.0 + 0.3275911 * z)
+    poly = t * (
+        0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429)))
+    )
+    erf = 1.0 - poly * np.exp(-z * z)
+    return 0.5 * (1.0 + np.sign(x) * erf)
+
+
+def bs_price_v(
+    spot: float, k: np.ndarray, t: np.ndarray, vol: np.ndarray, call: np.ndarray
+) -> np.ndarray:
+    k, t, vol = (np.asarray(a, dtype=float) for a in (k, t, vol))
+    call = np.asarray(call, dtype=bool)
+    tt = np.maximum(t, 1e-9)
+    vv = np.maximum(vol, 1e-6)
+    sq = vv * np.sqrt(tt)
+    d1 = (np.log(spot / k) + (_RISK_FREE + 0.5 * vv * vv) * tt) / sq
+    d2 = d1 - sq
+    disc = k * np.exp(-_RISK_FREE * tt)
+    c = spot * _ncdf_v(d1) - disc * _ncdf_v(d2)
+    p = disc * _ncdf_v(-d2) - spot * _ncdf_v(-d1)
+    out = np.where(call, c, p)
+    intrinsic = np.where(call, np.maximum(0.0, spot - k), np.maximum(0.0, k - spot))
+    return np.where((t <= 0) | (vol <= 0), intrinsic, out)
+
+
+def implied_vol_v(
+    price: np.ndarray, spot: float, k: np.ndarray, t: np.ndarray, call: np.ndarray
+) -> np.ndarray:
+    """Vectorised bisection IV (decimal); NaN where the price is outside no-arb bounds."""
+    price = np.asarray(price, dtype=float)
+    lo = np.full(price.shape, 0.005)
+    hi = np.full(price.shape, 3.0)
+    ok = (
+        (price > 0)
+        & (t > 0)
+        & (bs_price_v(spot, k, t, lo, call) <= price)
+        & (price <= bs_price_v(spot, k, t, hi, call))
+    )
+    for _ in range(50):
+        mid = 0.5 * (lo + hi)
+        above = bs_price_v(spot, k, t, mid, call) > price
+        hi = np.where(above, mid, hi)
+        lo = np.where(above, lo, mid)
+    return np.where(ok, 0.5 * (lo + hi), np.nan)
+
+
+def model_untraded_prices(
+    spot: float,
+    strikes: np.ndarray,
+    is_call: np.ndarray,
+    t: np.ndarray,
+    expiry_key: np.ndarray,
+    px: np.ndarray,
+    traded: np.ndarray,
+) -> np.ndarray:
+    """Black-Scholes prices for contracts with no trade at this print.
+
+    Bhavcopy carries an untraded contract's last traded close forward unchanged (often days
+    old) and has no open print for it at all, so marking a spread's quiet wing at that price
+    after a gap misstates the spread (it can even lose more than its width). Each untraded
+    contract is instead priced at the current spot with the IV interpolated across strikes
+    from that expiry's traded out-of-the-money options (flat beyond the last traded strike).
+    Returns NaN where an expiry has no usable traded IV.
+    """
+    out = np.full(len(px), np.nan)
+    for e in np.unique(expiry_key[~traded]):
+        m = expiry_key == e
+        otm = traded & m & ((is_call & (strikes >= spot)) | (~is_call & (strikes <= spot)))
+        if not otm.any():
+            otm = traded & m
+        if not otm.any():
+            continue
+        iv = implied_vol_v(px[otm], spot, strikes[otm], t[otm], is_call[otm])
+        good = np.isfinite(iv)
+        if not good.any():
+            continue
+        ks, inv = np.unique(strikes[otm][good], return_inverse=True)  # sorted, one per strike
+        ivs = np.bincount(inv, weights=iv[good]) / np.bincount(inv)
+        tgt = m & ~traded
+        vol = np.interp(strikes[tgt], ks, ivs)
+        out[tgt] = bs_price_v(spot, strikes[tgt], t[tgt], vol, is_call[tgt])
+    return out
+
+
 def _ts(d: date, hm: tuple[int, int]) -> pd.Timestamp:
     return pd.Timestamp(datetime(d.year, d.month, d.day, hm[0], hm[1])).tz_localize(IST)
 
@@ -124,10 +217,12 @@ class DailyMarket:
         end: date | None = None,
         index_half_spread_pct: float = 0.004,
         stock_half_spread_pct: float = 0.015,
+        model_untraded: bool = True,
     ) -> None:
         df = pd.read_parquet(dataset)
         if symbols:
             df = df[df["symbol"].isin(symbols)]
+        self.model_untraded = model_untraded
         self.index_hs = index_half_spread_pct
         self.stock_hs = stock_half_spread_pct
         futs = df[df["inst"].isin(["IDF", "STF"])]
@@ -195,17 +290,31 @@ class DailyMarket:
         is_open = (snap.hour, snap.minute) == OPEN_T
         px = (g["open"] if is_open else g["close"]).to_numpy(dtype=float)
         traded = g["volume"].to_numpy() > 0
-        keep = px > 0
-        if is_open:
-            keep &= traded  # an untraded contract has no real open print
-        g = g[keep]
-        px, traded = px[keep], traded[keep]
-        hs = self._half_spread(sym, px, traded)
         bar = self.daily.get(sym)
         if bar is not None and d in bar.index:
             spot = float(bar.at[d, "open"] if is_open else bar.at[d, "close"])
         else:
             spot = float(g["underlying"].iloc[0])
+        if self.model_untraded and (~traded).any():
+            days = np.array([(e - d).days for e in g["expiry"]], dtype=float)
+            t = (np.maximum(days, 0.0) + (0.25 if is_open else 0.01)) / 365.0
+            model = model_untraded_prices(
+                spot,
+                g["strike"].to_numpy(dtype=float),
+                (g["option_type"] == "CE").to_numpy(),
+                t,
+                days,
+                px,
+                traded,
+            )
+            use = ~traded & np.isfinite(model)
+            px = np.where(use, np.maximum(0.05, np.round(model / 0.05) * 0.05), px)
+        keep = px > 0
+        if is_open and not self.model_untraded:
+            keep &= traded  # an untraded contract has no real open print
+        g = g[keep]
+        px, traded = px[keep], traded[keep]
+        hs = self._half_spread(sym, px, traded)
         return pd.DataFrame(
             {
                 "contract_symbol": [
@@ -281,16 +390,8 @@ class DailyMarket:
         return pd.DataFrame({"open": [px], "high": [px], "low": [px], "close": [px]}, index=[snap])
 
     # ------------------------------------------------------------------ context
-    def _atm_iv(
-        self, chain: pd.DataFrame, spot: float, today: date
-    ) -> tuple[float | None, int | None, date | None, float]:
-        exps = sorted(e for e in chain["expiry"].unique() if date.fromisoformat(e) > today)
-        if not exps:
-            return None, None, None, 50.0
-        exp = date.fromisoformat(exps[0])
-        sub = chain[chain["expiry"] == exps[0]]
-        step = infer_strike_step(sub["strike"])
-        dte = (exp - today).days
+    @staticmethod
+    def _expiry_atm_iv(sub: pd.DataFrame, spot: float, dte: int) -> float | None:
         t = dte / 365.0
         ivs = []
         for k in sorted(sub["strike"].unique(), key=lambda x: abs(x - spot))[:2]:
@@ -301,7 +402,29 @@ class DailyMarket:
                 iv = implied_vol(float(row["ltp"].iloc[0]), spot, float(k), t, ot == "CE")
                 if iv is not None:
                     ivs.append(iv)
-        return (float(np.median(ivs)) if ivs else None), dte, exp, step
+        return float(np.median(ivs)) if ivs else None
+
+    def _atm_iv(
+        self, chain: pd.DataFrame, spot: float, today: date
+    ) -> tuple[float | None, int | None, date | None, float, tuple]:
+        """Front-expiry ATM IV, DTE, expiry, strike step, plus ATM IV per expiry <= 60 DTE."""
+        exps = sorted(e for e in chain["expiry"].unique() if date.fromisoformat(e) > today)
+        if not exps:
+            return None, None, None, 50.0, ()
+        exp = date.fromisoformat(exps[0])
+        sub = chain[chain["expiry"] == exps[0]]
+        step = infer_strike_step(sub["strike"])
+        dte = (exp - today).days
+        front = self._expiry_atm_iv(sub, spot, dte)
+        per: list[tuple[date, float]] = [] if front is None else [(exp, front)]
+        for e in exps[1:]:
+            ed = date.fromisoformat(e)
+            if (ed - today).days > 60:
+                break
+            iv = self._expiry_atm_iv(chain[chain["expiry"] == e], spot, (ed - today).days)
+            if iv is not None:
+                per.append((ed, iv))
+        return front, dte, exp, step, tuple(per)
 
     def day_change_pct(self, sym: str, now: pd.Timestamp) -> float | None:
         bar = self.daily.get(sym)
@@ -344,7 +467,7 @@ class DailyMarket:
         mid = 0.5 * (float(today["high"]) + float(today["low"]))
         h_ref = (float(prior["close"].tail(3).sum()) + mid) / 4.0
         h1_trend = _trend(spot, h_ref, 0.1 * atr15)
-        atm_iv, dte, exp, step = self._atm_iv(chain, spot, d)
+        atm_iv, dte, exp, step, expiry_ivs = self._atm_iv(chain, spot, d)
         call_wall = put_wall = None
         if exp is not None:
             sub = chain[chain["expiry"] == exp.isoformat()]
@@ -401,6 +524,7 @@ class DailyMarket:
             is_index=is_index,
             day_change_pct=day_chg,
             rs_vs_index=(day_chg - bench) if bench is not None else None,
+            expiry_ivs=expiry_ivs,
             expiries=tuple(
                 sorted(date.fromisoformat(e) for e in chain["expiry"].unique() if e > d.isoformat())
             ),

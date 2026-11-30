@@ -123,6 +123,14 @@ class MarketContext:
     hv20: float | None = None
     hv_pctile: float | None = None
     expiries: tuple = ()  # option expiries listed after today (ascending)
+    expiry_ivs: tuple = ()  # ((expiry, ATM IV %), ...) for the expiries the chain carries
+
+    def iv_for(self, expiry: date) -> float | None:
+        """ATM IV of a specific expiry (term structure); None when the chain lacks it."""
+        for e, iv in self.expiry_ivs:
+            if e == expiry:
+                return iv
+        return None
 
     @property
     def regime(self) -> str:
@@ -225,6 +233,7 @@ def build_context(
     expiry = None
     step = 50.0
     exps_all: tuple = ()
+    expiry_ivs: list[tuple[date, float]] = []
     if chain is not None and not chain.empty:
         exps = sorted(
             e for e in chain["expiry"].unique() if date.fromisoformat(str(e)[:10]) > today
@@ -247,6 +256,13 @@ def build_context(
                     call_wall = float(ce.loc[ce["oi"].idxmax(), "strike"])
                 if not pe.empty and pe["oi"].max() > 0:
                     put_wall = float(pe.loc[pe["oi"].idxmax(), "strike"])
+        if "iv" in chain:
+            for e in exps:
+                es = chain[chain["expiry"] == e]
+                k = es.iloc[(es["strike"] - spot).abs().argsort()[:1]]["strike"].iloc[0]
+                iv = es.loc[es["strike"] == k, "iv"]
+                if iv.notna().any():
+                    expiry_ivs.append((date.fromisoformat(str(e)[:10]), float(iv.mean())))
 
     d_atr = _atr(prior_d.tail(40), 14) if len(prior_d) >= 5 else 0.0
     d_high20 = float(prior_d["high"].tail(20).max()) if len(prior_d) >= 20 else None
@@ -307,5 +323,6 @@ def build_context(
         day_change_pct=day_chg,
         rs_vs_index=rs,
         expiries=exps_all,
+        expiry_ivs=tuple(expiry_ivs),
         **daily_regime_features(prior_d),
     )

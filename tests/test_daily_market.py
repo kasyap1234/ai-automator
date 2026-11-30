@@ -150,3 +150,42 @@ def test_read_old_day_derives_spot_and_lot(tmp_path):
     assert set(df["inst"]) == {"IDF", "IDO"} and (df["lot_size"] == lot).all()
     assert df["underlying"].iloc[0] == pytest.approx(spot, rel=0.002)  # parity, 2-digit years
     assert str(df["expiry"].iloc[0]) == "2016-06-08"
+
+
+def test_untraded_contracts_are_repriced_not_carried_stale():
+    """Bhavcopy repeats an untraded contract's old close; the market reprices it off the
+    traded strikes' IV at the current spot so a quiet spread wing is not marked stale."""
+    import numpy as np
+
+    from ai_automator.backtest.daily_market import model_untraded_prices
+
+    spot, t = 24_000.0, 10 / 365
+    strikes = np.arange(23_000.0, 25_050.0, 100.0)
+    is_call = strikes >= spot
+    px = np.array([bs_price(spot, k, t, 0.15, c) for k, c in zip(strikes, is_call, strict=True)])
+    traded = np.ones(len(strikes), dtype=bool)
+    traded[[0, 3, -1]] = False  # far wings and one inner strike did not trade
+    stale = px.copy()
+    stale[~traded] = 999.0  # a days-old close carried forward
+    out = model_untraded_prices(
+        spot, strikes, is_call, np.full(len(strikes), t), np.zeros(len(strikes)), stale, traded
+    )
+    assert np.isnan(out[traded]).all()
+    assert out[~traded] == pytest.approx(px[~traded], rel=0.02, abs=0.05)
+
+
+def test_open_snapshot_prices_untraded_wing_instead_of_dropping_it(tmp_path):
+    path, days = _synthetic(tmp_path)
+    df = pd.read_parquet(path)
+    day = days[-3]
+    wing = (df["date"] == day) & (df["inst"] == "IDO") & (df["strike"] == 23_000.0)
+    df.loc[wing, ["open", "volume"]] = [0.0, 0]
+    df.to_parquet(path, index=False)
+    mkt = DailyMarket(path)
+    o, _ = mkt.day_bar_closes("NIFTY", day)
+    chain = mkt.chain_at("NIFTY", o)
+    row = chain[(chain["strike"] == 23_000.0) & (chain["option_type"] == "PE")]
+    assert len(row) == 1 and row["bid"].iloc[0] == 0.0  # quoted, but never picked for entry
+    assert float(row["ltp"].iloc[0]) > 0
+    legacy = DailyMarket(path, model_untraded=False).chain_at("NIFTY", o)
+    assert legacy[legacy["strike"] == 23_000.0].empty
