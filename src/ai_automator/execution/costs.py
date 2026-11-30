@@ -11,7 +11,9 @@ class NSEOptionsCostModel(BaseModel):
     """Standard discount-broker + NSE statutory charges for Indian equity/index options."""
 
     brokerage_per_order_inr: float = Field(default=20.0, ge=0.0)
-    stt_sell_pct: float = Field(default=0.001, ge=0.0)  # 0.10% on SELL option premium
+    # 0.15% on SELL option premium from 2026-04-01 (Finance Act 2026; was 0.10%). Backtests
+    # apply today's rate to all history: on the live book it costs ~0.1-0.8 pts/yr.
+    stt_sell_pct: float = Field(default=0.0015, ge=0.0)
     exchange_txn_pct: float = Field(default=0.0003503, ge=0.0)  # 0.03503% NSE options txn
     sebi_pct: float = Field(default=0.000001, ge=0.0)  # Rs 10 / crore
     stamp_duty_buy_pct: float = Field(default=0.00003, ge=0.0)  # 0.003% on BUY turnover
