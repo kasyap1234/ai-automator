@@ -35,6 +35,12 @@ class CollateralConfig(BaseModel):
     liquidbees_pct: float = Field(default=0.70, ge=0.0, le=1.0)
     niftybees_pct: float = Field(default=0.30, ge=0.0, le=1.0)
     haircut_pct: float = Field(default=0.10, ge=0.0, lt=1.0)
+    # Annual % earned by capital parked in a liquid fund / liquid ETF pledged as margin
+    # (counts as cash-equivalent collateral). Backtest reporting only: added to the
+    # whole-book summary as interest, never to per-strategy P&L. 0 = ignore.
+    idle_yield_pct: float = Field(default=0.0, ge=0.0, le=20.0)
+    # Share of capital kept in plain cash for premium debits and daily MTM; earns nothing.
+    cash_buffer_pct: float = Field(default=0.10, ge=0.0, le=1.0)
 
     @model_validator(mode="after")
     def _validate_weights(self) -> CollateralConfig:

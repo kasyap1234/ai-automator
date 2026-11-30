@@ -448,6 +448,18 @@ class PlaybookResult:
     initial_capital_inr: float
     blocked: list[PlaybookTrade] = field(default_factory=list)
     gate_rejections: list[tuple[str, list[str]]] = field(default_factory=list)
+    idle_yield_pct: float = 0.0  # annual % on idle capital (liquid fund pledged as margin)
+    cash_buffer_pct: float = 0.0  # share of capital kept as plain cash (earns nothing)
+
+    def interest_inr(self, days: list[date] | None = None) -> float:
+        """Simple interest on capital parked in a liquid fund over the calendar span of
+        `days` (default: the whole run). An assumption, not a backtested return."""
+        span = sorted(days if days is not None else self.days)
+        if not span or self.idle_yield_pct <= 0:
+            return 0.0
+        cal_days = (span[-1] - span[0]).days + 1
+        parked = self.initial_capital_inr * (1.0 - self.cash_buffer_pct)
+        return parked * self.idle_yield_pct / 100.0 * cal_days / 365.0
 
     def summary(self, trades: list[PlaybookTrade] | None = None) -> dict:
         tr = self.trades if trades is None else trades
@@ -462,7 +474,7 @@ class PlaybookResult:
         max_dd = float(np.max(np.maximum.accumulate(eq0) - eq0))
         vals = np.array(list(daily.values())) if daily else np.array([0.0])
         net = float(sum(nets))
-        return {
+        out = {
             "trades": len(tr),
             "win_rate_pct": round(100 * len(wins) / len(nets), 1) if nets else 0.0,
             "gross_inr": round(sum(t.gross_pnl_inr for t in tr)),
@@ -481,6 +493,15 @@ class PlaybookResult:
             if vals.std() > 0
             else 0.0,
         }
+        if trades is None and self.idle_yield_pct > 0:
+            # Whole book only. Trading figures above (incl. max DD) exclude the interest.
+            interest = self.interest_inr()
+            out["interest_inr"] = round(interest)
+            out["net_with_interest_inr"] = round(net + interest)
+            out["roi_with_interest_pct"] = round(
+                100 * (net + interest) / self.initial_capital_inr, 2
+            )
+        return out
 
     def by_strategy(self) -> dict[str, dict]:
         names = sorted({t.strategy for t in self.trades})
@@ -830,4 +851,6 @@ def run_playbook_backtest(
         initial_capital_inr=capital,
         blocked=blocked,
         gate_rejections=gate_rejections,
+        idle_yield_pct=app_cfg.collateral.idle_yield_pct,
+        cash_buffer_pct=app_cfg.collateral.cash_buffer_pct,
     )

@@ -12,6 +12,11 @@ collateral:
   liquidbees_pct: 0.70
   niftybees_pct: 0.30
   haircut_pct: 0.10
+  # Backtest reporting: interest on capital parked in a liquid fund/ETF pledged as margin.
+  # 5% is a conservative assumption (liquid funds paid ~3-8% over 2010-2026); it is reported
+  # separately (interest_inr, roi_with_interest_pct) and never mixed into strategy P&L.
+  idle_yield_pct: 5.0
+  cash_buffer_pct: 0.10  # kept as plain cash for premium debits / daily MTM
 
 liquidity:
   max_bid_ask_spread_pct: 1.5
