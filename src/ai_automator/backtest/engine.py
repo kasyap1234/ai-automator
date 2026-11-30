@@ -244,6 +244,8 @@ class PlaybookTrade:
     features: dict = field(default_factory=dict)
     holding: str = "intraday"
     entry_date: date | None = None
+    # (side, option type, strike, expiry ISO, entry fill) per leg, for live comparisons
+    legs: list[tuple[str, str, float, str, float]] = field(default_factory=list)
 
     @property
     def net_pnl_inr(self) -> float:
@@ -659,6 +661,16 @@ def run_playbook_backtest(
                     features=o.features,
                     holding=o.intent.holding,
                     entry_date=o.entry_day,
+                    legs=[
+                        (
+                            leg.side.value,
+                            leg.option_type.value,
+                            float(leg.strike),
+                            leg.expiry.isoformat(),
+                            float(leg.avg_entry_price),
+                        )
+                        for leg in o.pos.legs
+                    ],
                 )
             )
             del book[key]

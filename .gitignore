@@ -30,3 +30,4 @@ data/nse_bhavcopy/
 
 # agent worktrees
 .claude/worktrees/
+data/live_compare/

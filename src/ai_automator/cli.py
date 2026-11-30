@@ -553,6 +553,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_chk.add_argument("--config", default="config/settings.yaml")
 
+    p_cmp = sub.add_parser(
+        "compare-live",
+        help="Replay the live window in the daily backtest and match alerts trade by trade",
+    )
+    p_cmp.add_argument("--config", default="config/settings.yaml")
+    p_cmp.add_argument("--db", default="data/live_state.db", help="Copy of the VM's state.db")
+    p_cmp.add_argument("--dataset", default="data/nse_bhavcopy/fo_daily.parquet")
+    p_cmp.add_argument("--start", default="2026-12-01", help="First live session (YYYY-MM-DD)")
+    p_cmp.add_argument("--end", default=None, help="Last session (default: dataset end)")
+    p_cmp.add_argument("--csv", default="data/live_compare/latest.csv")
+
     return parser
 
 
@@ -609,6 +620,23 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_run_live(config_path=args.config)
     if args.command == "check-setup":
         return _cmd_check_setup(config_path=args.config)
+    if args.command == "compare-live":
+        from datetime import date as _date
+        from pathlib import Path as _Path
+
+        from ai_automator.backtest.live_compare import compare
+
+        print(
+            compare(
+                args.config,
+                _Path(args.db),
+                args.dataset,
+                _date.fromisoformat(args.start),
+                _date.fromisoformat(args.end) if args.end else None,
+                _Path(args.csv) if args.csv else None,
+            )
+        )
+        return 0
     return 1
 
 

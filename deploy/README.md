@@ -92,3 +92,28 @@ Telegram commands from the configured chat: `/status`, `/pause`, `/resume`, `/to
 - Every TAKE_TRADE alert is auto-tracked as if you took it (`runtime.auto_track_advisories`).
 - Updating: copy the new code, `uv sync --frozen --no-dev`, `sudo systemctl restart ai-automator`.
   State (`data/state.db`) survives restarts; open positional advisories keep being tracked.
+
+## Live vs backtest comparison
+
+Run on your machine, not the VM (the backtest needs about 2 GB of RAM):
+
+```bash
+deploy/compare-live.sh            # live window from 2026-12-01, the first positional session
+deploy/compare-live.sh 2027-01-01 # or from another start date
+```
+
+It copies the VM's `data/state.db` to `data/live_state.db`, downloads new NSE bhavcopy days,
+rebuilds `data/nse_bhavcopy/fo_daily.parquet`, then runs `ai-automator compare-live`. That
+replays the same sessions in the daily backtest with the live settings (intraday stops
+"anchored", as live stops credit spreads intraday) and pairs trades on entry date, index and
+strategy. The report is printed and saved to `data/live_compare/<date>.txt` and `.csv`.
+
+What to look at, in order:
+- **Signals**: trades only one side took. Some are expected (live enters at the first 15-min
+  slot from 14:30 on live quotes; the backtest decides at 15:15 on the bhavcopy close), but
+  most signals should appear in both.
+- **Entry credit per unit, live minus backtest**: negative means real quotes pay less than the
+  backtest assumes (wider spreads than its 0.4% half-spread).
+- **P&L per lot, live vs backtest** on trades closed in both: the gap is the backtest's
+  optimism (or pessimism). Both are before charges. Live P&L is estimated from leg bid/ask at
+  the exit alert, so it assumes you closed at that moment.
