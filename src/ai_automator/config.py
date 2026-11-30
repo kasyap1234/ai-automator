@@ -121,6 +121,9 @@ class RiskConfig(BaseModel):
     # Small accounts: when a strategy's weighted budget cannot afford one lot, still approve
     # 1 lot if that lot's max loss is <= this % of capital (0 = off, the backtested behaviour)
     min_one_lot_max_risk_pct: float = Field(default=0.0, ge=0.0, le=10.0)
+    # Portfolio crash cap: summed worst-case loss of every open structure plus the new one if
+    # the market gaps through all strikes on one side, as % of capital (0 = off)
+    max_crash_loss_pct: float = Field(default=0.0, ge=0.0, le=100.0)
 
     @model_validator(mode="after")
     def _validate_windows(self) -> RiskConfig:

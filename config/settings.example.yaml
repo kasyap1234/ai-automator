@@ -60,6 +60,11 @@ risk:
   min_stop_atr_mult: 1.0  # stops closer than 1x ATR(15m) get pushed out before sizing
   min_target_r: 2.0  # targets below 2R get extended (backtest: 1.5R -> 2R lifted net PnL)
   min_one_lot_max_risk_pct: 7.0  # small account: send 1 lot even when over the weighted budget, if <= 7% of capital
+  # Crash cap: open structures + the new one may lose at most this % of capital together if
+  # the market gaps through every strike on one side (risk/stress.py). 2010-2026 test: max
+  # drawdown 12.0/20.9/12.8% -> 11.0/14.0/9.0% (2010-19 / 2020-Jul24 / Jul24-Nov26) for
+  # -0.6/+3.1/-4.5 pts of annual return. 0 = off.
+  max_crash_loss_pct: 10.0
   swing_entry_start_ist: "14:30"  # positional (NRML) entries are decided near the close
   swing_entry_end_ist: "15:20"
   max_swing_positions: 10

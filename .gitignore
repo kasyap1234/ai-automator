@@ -27,3 +27,6 @@ data/**/charts/
 
 # NSE bhavcopy archives and derived dataset
 data/nse_bhavcopy/
+
+# agent worktrees
+.claude/worktrees/

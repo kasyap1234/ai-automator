@@ -9,8 +9,9 @@ from types import SimpleNamespace
 
 import pandas as pd
 import pytest
-from test_rules_playbook import IST, ONLY, _ctx
+from test_rules_playbook import IST, NOW, ONLY, _chain, _ctx
 
+from ai_automator.backtest.engine import build_plan_from_intent
 from ai_automator.interfaces.telegram import StrategyAdvisory, format_strategy_advisory
 from ai_automator.models import UnderlyingUniverseItem
 from ai_automator.runtime.advisory_tracker import AdvisoryTracker
@@ -191,3 +192,159 @@ async def test_recorder_only_records_requested_symbols(tmp_path) -> None:
     assert stats["universe"] == 2 and stats["errors"] == 0
     assert set(fetched) == {"NIFTY", "MIDCPNIFTY"}
     assert (tmp_path / "2026-11-30" / "candles.parquet").exists()
+
+
+# ---------------------------------------------------------------- crash cap (risk/stress.py)
+def _stress_leg(side, ot, strike, px, units=65):
+    from ai_automator.execution_models import OptionType, OrderSide
+    from ai_automator.risk.stress import StressLeg
+
+    return StressLeg(OrderSide(side), OptionType(ot), strike, units, px)
+
+
+def test_side_losses_of_defined_risk_structures() -> None:
+    from ai_automator.risk.stress import side_losses
+
+    # short put spread 23500/23300 for 40 credit: loses (200 - 40) x 65 on a crash only
+    put_spread = [_stress_leg("BUY", "PE", 23_300, 10), _stress_leg("SELL", "PE", 23_500, 50)]
+    assert side_losses(put_spread) == pytest.approx((160 * 65, 0.0))
+    # bull call debit spread: the whole debit on a crash, nothing on a rally
+    debit = [_stress_leg("BUY", "CE", 24_200, 120), _stress_leg("SELL", "CE", 24_400, 40)]
+    assert side_losses(debit) == pytest.approx((80 * 65, 0.0))
+    # iron condor (wings 200, credit 60): either side can lose width - credit
+    condor = put_spread + [
+        _stress_leg("SELL", "CE", 24_500, 30),
+        _stress_leg("BUY", "CE", 24_700, 10),
+    ]
+    assert side_losses(condor) == pytest.approx((140 * 65, 140 * 65))
+
+
+def _gate_setup(cap_pct: float):
+    from ai_automator.config import CollateralConfig, ExecutionConfig, RiskConfig
+    from ai_automator.execution_models import AccountMarginSnapshot, DailyRiskState
+    from ai_automator.risk.gate import RiskGate
+
+    acct = AccountMarginSnapshot(
+        timestamp=NOW, cash_balance_inr=400_000.0, liquidbees_value_inr=0, niftybees_value_inr=0
+    )
+    cfg = RiskConfig(
+        max_risk_per_trade_pct=7.0,
+        max_daily_drawdown_pct=10.5,
+        min_risk_reward=0.5,
+        max_charges_to_reward_pct=50.0,
+        max_correlated_positions=10,
+        max_concurrent_trades=10,
+        max_crash_loss_pct=cap_pct,
+    )
+    gate = RiskGate(cfg, CollateralConfig(), ExecutionConfig())
+    return gate, acct, DailyRiskState(trading_date=NOW.date())
+
+
+def _open_put_spread(units_lots: int, pid: str = "P1"):
+    from ai_automator.execution_models import (
+        ActivePosition,
+        OptionType,
+        OrderSide,
+        PositionDirection,
+        PositionLeg,
+        TradeAction,
+    )
+
+    def leg(side, k, px):
+        return PositionLeg(
+            symbol=f"NIFTY_{k}_PE",
+            underlying="BANKNIFTY",
+            expiry=date(2026, 12, 8),
+            strike=k,
+            option_type=OptionType.PE,
+            side=OrderSide(side),
+            lot_size=65,
+            lots=units_lots,
+            avg_entry_price=px,
+        )
+
+    return ActivePosition(
+        position_id=pid,
+        plan_id=pid,
+        underlying="BANKNIFTY",
+        is_index=True,
+        action=TradeAction.CREDIT_SPREAD,
+        direction=PositionDirection.BULLISH,
+        lots=units_lots,
+        legs=[leg("BUY", 23_300.0, 10.0), leg("SELL", 23_500.0, 50.0)],
+        max_loss_cap_inr=160 * 65 * units_lots,
+        margin_used_inr=0.0,
+        opened_at=NOW,
+        product="NRML",
+        book="premium",
+    )
+
+
+def test_crash_cap_cuts_lots_then_blocks() -> None:
+    from ai_automator.risk.stress import plan_stress_legs, side_losses
+
+    ((intent, _),) = generate_intents(_ctx(), DayMemory(), ONLY("TREND_ORB"))
+    plan = build_plan_from_intent(intent, _chain(), pd.Timestamp(NOW))
+    plan = plan.model_copy(update={"position_size_scale": 1.0})  # 7% budget: several lots
+    per_lot_down, _ = side_losses(plan_stress_legs(plan, 1))
+    assert per_lot_down > 0
+
+    gate, acct, state = _gate_setup(0.0)
+    free = gate.evaluate_entry(plan, acct, state, [], NOW)
+    assert free.approved and free.approved_lots >= 3
+
+    # open book already loses 10 lots x 160 x 65 = INR 104k on a crash; cap 30% = INR 120k
+    book = [_open_put_spread(10)]
+    gate, acct, state = _gate_setup(30.0)
+    v = gate.evaluate_entry(plan, acct, state, book, NOW)
+    room = 120_000 - 104_000
+    assert v.approved and v.approved_lots == int(room // per_lot_down) < free.approved_lots
+    assert any(w.startswith("CRASH_CAP") for w in v.warnings)
+
+    gate, acct, state = _gate_setup(26.0)  # INR 104k limit: nothing left
+    v = gate.evaluate_entry(plan, acct, state, book, NOW)
+    assert not v.approved and any(r.startswith("Crash cap") for r in v.reasons)
+
+
+def test_tracked_advisories_carry_legs_for_the_crash_cap() -> None:
+    from ai_automator.risk.stress import position_stress_legs, side_losses
+    from ai_automator.runtime.advisory_tracker import TrackedAdvisory
+
+    adv = TrackedAdvisory(
+        advisory_id=1,
+        trading_date=date(2026, 11, 30),
+        created_at=datetime(2026, 11, 30, 9, 45, tzinfo=IST),
+        underlying="MIDCPNIFTY",
+        regime="TREND_ORB",
+        action="DEBIT_SPREAD",
+        direction="BULLISH",
+        verdict_label="TAKE_TRADE",
+        entry_spot=14514.8,
+        approved_lots=1,
+        expiry=date(2026, 12, 29),
+        legs=MIDCP_LEGS,
+    )
+    legs = TradingEngineOrchestrator._tracked_legs(adv)
+    assert [(leg.side.value, leg.avg_entry_price) for leg in legs] == [
+        ("BUY", 344.1),
+        ("SELL", 245.4),
+    ]
+    from ai_automator.execution_models import (
+        ActivePosition,
+        PositionDirection,
+        TradeAction,
+    )
+
+    pos = ActivePosition(
+        position_id="A",
+        plan_id="A",
+        underlying="MIDCPNIFTY",
+        action=TradeAction.DEBIT_SPREAD,
+        direction=PositionDirection.BULLISH,
+        lots=1,
+        legs=legs,
+        max_loss_cap_inr=11_844.0,
+        margin_used_inr=0.0,
+        opened_at=NOW,
+    )
+    assert side_losses(position_stress_legs(pos)) == pytest.approx((98.7 * 120, 0.0))

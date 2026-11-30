@@ -18,7 +18,10 @@ from ai_automator.data.provider import IST, MarketDataProvider
 from ai_automator.execution_models import (
     AccountMarginSnapshot,
     ActivePosition,
+    OptionType,
+    OrderSide,
     PositionDirection,
+    PositionLeg,
     RiskVerdict,
     TradeAction,
 )
@@ -382,10 +385,39 @@ class TradingEngineOrchestrator:
                         opened_at=a.created_at,
                         product="NRML" if a.product == "NRML" else "MIS",
                         book=book_of(a.strategy) if a.strategy else "",
+                        legs=self._tracked_legs(a),
                     )
                 )
             except ValueError:
                 continue
+        return out
+
+    @staticmethod
+    def _tracked_legs(a) -> list[PositionLeg]:
+        """Legs of a tracked advisory as filled at the alert's touch (crash-cap stress)."""
+        if a.expiry is None:
+            return []
+        out: list[PositionLeg] = []
+        for leg in a.legs:
+            try:
+                side = OrderSide(leg["side"])
+                px = float(leg.get("ask" if side == OrderSide.BUY else "bid") or 0.0)
+                out.append(
+                    PositionLeg(
+                        symbol=leg["symbol"],
+                        underlying=a.underlying,
+                        expiry=a.expiry,
+                        strike=float(leg["strike"]),
+                        option_type=OptionType(leg["option_type"]),
+                        side=side,
+                        lot_size=int(leg.get("lot_size") or 1),
+                        lots=max(1, a.approved_lots),
+                        ratio=int(leg.get("ratio", 1) or 1),
+                        avg_entry_price=max(0.0, px),
+                    )
+                )
+            except (KeyError, TypeError, ValueError):
+                return []  # incomplete legs: fall back to the max-loss cap
         return out
 
     @staticmethod

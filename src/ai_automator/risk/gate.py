@@ -20,6 +20,7 @@ from ai_automator.risk.collateral import (
     compute_collateral_summary,
     compute_defined_risk_and_reward,
 )
+from ai_automator.risk.stress import max_lots_within_cap
 
 INDEX_CORRELATION_BUCKET = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"}
 
@@ -279,6 +280,34 @@ class RiskGate:
                 f"INR {budget:.0f} budget (capped at "
                 f"{self.risk_cfg.min_one_lot_max_risk_pct:g}% of capital)"
             )
+        # 11. Portfolio crash cap: all open structures + this one, losing together if the
+        # market gaps through every strike on one side (see risk/stress.py)
+        crash_pct = self.risk_cfg.max_crash_loss_pct
+        if crash_pct > 0 and approved_lots >= 1 and plan.legs:
+            cap_inr = col.total_effective_capital_inr * crash_pct / 100.0
+            fit, book, per_lot = max_lots_within_cap(
+                plan, active_positions, cap_inr, approved_lots
+            )
+            if fit < approved_lots:
+                side = "down" if per_lot[0] >= per_lot[1] else "up"
+                have = book[0] if side == "down" else book[1]
+                add = per_lot[0] if side == "down" else per_lot[1]
+                if fit < 1:
+                    reasons.append(
+                        f"Crash cap: open book already loses INR {have:,.0f} on a gap {side}; "
+                        f"1 lot adds INR {add:,.0f}, over the INR {cap_inr:,.0f} "
+                        f"({crash_pct:g}%) limit"
+                    )
+                else:
+                    warnings.append(
+                        f"CRASH_CAP: lots cut {approved_lots}->{fit} (gap {side} loss "
+                        f"INR {have + add * fit:,.0f} of INR {cap_inr:,.0f} limit)"
+                    )
+                    scale = fit / approved_lots
+                    approved_lots = fit
+                    max_loss_cap = round(max_loss_cap * scale, 2)
+                    est_margin = round(est_margin * scale, 2)
+
         if risk_per_lot > 0 and approved_lots < 1:
             reasons.append(
                 "Insufficient risk budget or collateral headroom for even 1 lot "
