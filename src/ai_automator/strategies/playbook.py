@@ -34,10 +34,13 @@ REGIME_PREMIUM_BOOKS = {
     "MONTHLY_CONDOR": "premium_m",
     "PANIC_PUT": "premium_v",
     "BEAR_CALL": "premium_d",
+    "MONTHLY_PUT": "premium_t",
 }
 # breakout ensemble members: one directional book each, so lookbacks can stack on a trend
 TREND_LOOKBACKS = {"SWING_TREND": 20, "SWING_TREND_10": 10, "SWING_TREND_55": 55}
 POSITIONAL_DIRECTIONAL = set(TREND_LOOKBACKS)
+# crash continuation put spread: its own directional book beside SWING_TREND
+CRASH_BOOK = {"CRASH_PUT": "directional_c"}
 
 
 def book_of(strategy: str) -> str:
@@ -47,6 +50,8 @@ def book_of(strategy: str) -> str:
         return "premium"
     if strategy in REGIME_PREMIUM_BOOKS:
         return REGIME_PREMIUM_BOOKS[strategy]
+    if strategy in CRASH_BOOK:
+        return CRASH_BOOK[strategy]
     if strategy in POSITIONAL_DIRECTIONAL:
         lb = TREND_LOOKBACKS[strategy]
         return "directional" if lb == 20 else f"directional{lb}"
@@ -152,6 +157,15 @@ class PlaybookParams:
     sc_stop_mult: float = 2.0
     sc_exit_days_before_expiry: int = 0  # 0 = flatten at the open on expiry day
     sc_min_iv: float | None = 11.0  # premium below ~11 IV lost money
+    # Bear call spreads in daily downtrends: off since 2026-11-30. They lost in 2010-19
+    # (41 trades, -4k) and in the 2020-26 confirmation (315 trades, -108k) while the bull put
+    # and condor sides made the money; skipping them took 2020-26 from ~22%/yr (DD 19.5%) to
+    # ~29%/yr (DD 14.8%). Indian index downtrends snap back too often to sell calls into.
+    sc_bear_side: bool = False
+    # variance-risk-premium gate for SWING_CREDIT / MONTHLY_CONDOR: sell only when the ATM IV
+    # of the traded expiry is at least this multiple of 20-session realised vol (None = off).
+    # Tested 1.0 on 2010-19: SWING_CREDIT better, MONTHLY_CONDOR negative, book worse -> off.
+    vrp_min_ratio: float | None = None
     # SWING_TREND (daily breakout debit spread)
     st_entry_min: int = 330
     st_min_dte: int = 3
@@ -169,6 +183,9 @@ class PlaybookParams:
     st_expiry_min_dte: int = 10  # later expiry: ~same return, half the drawdown (2.4y test)
     st_ensemble_scale: float = 1.0  # size of each breakout-ensemble member
     st_regime_gate: bool = False  # only take breakouts the regime classifier calls a trend
+    # upside breakouts only. Downside breaks lost in 8 of 10 years 2010-19 (-39k), but they
+    # made +35k in 2020-26 (2020 crash, 2022) and long-only failed that confirmation -> off
+    st_long_only: bool = False
     # Regime premium strategies (round, pre-set values; see features.MarketContext.regime)
     # MONTHLY_CONDOR (RANGE): ~1 expected move out on a 25-45 DTE expiry, out by 7 DTE
     mc_dte: tuple[int, int] = (25, 45)
@@ -184,6 +201,19 @@ class PlaybookParams:
     rp_take_pct: float = 0.5
     rp_stop_mult: float = 2.0
     rp_max_hold_days: int = 20
+    # price regime credit strikes off the ATM IV of the expiry actually traded, not the front
+    # week's. Off: on 2010-19 it cut PANIC_PUT (front IV is higher in a panic, so the front
+    # week's IV places the short put further out - a useful accident) and the book returned less
+    rp_term_iv: bool = False
+    # MONTHLY_PUT (TREND_UP): monthly bull put spread ~1 EM below, managed like the condor.
+    # Passed 2010-19 + 2020-26 (see docs/strategy-review-2026-11-30.md); off until enabled.
+    tp_dte: tuple[int, int] = (25, 45)
+    tp_em_mult: float = 1.0
+    # CRASH_PUT (HIGH_VOL, below SMA50, fresh 20d closing low, red day): bear put debit spread.
+    # Rejected: lost in 7 of 10 years 2010-19 (PF 0.24) - Indian selloffs bounce. Kept off.
+    cp_stop_datr: float = 1.0
+    cp_target_r: float = 3.0
+    cp_max_hold_days: int = 5
     # per-strategy risk weights; 1.0 = full max_risk_per_trade_pct. Positional weights are
     # inverse weekly-P&L volatility measured on 2010-2019 only (then confirmed on 2020-2026);
     # intraday strategies stay at their previously tested ~2.5% of capital (0.36 x 7%).
@@ -192,6 +222,8 @@ class PlaybookParams:
         ("SWING_TREND", 0.25),
         ("MONTHLY_CONDOR", 0.52),
         ("PANIC_PUT", 1.0),
+        ("MONTHLY_PUT", 0.52),
+        ("CRASH_PUT", 0.25),
         ("TREND_ORB", 0.36),
         ("TREND_PULLBACK", 0.36),
         ("RANGE_FADE", 0.36),
@@ -462,7 +494,11 @@ def _swing_credit(ctx: MarketContext, p: PlaybookParams) -> TradeIntent | None:
     step = ctx.strike_step
     call_k = math.ceil((ctx.spot + p.sc_em_mult * em) / step) * step
     put_k = math.floor((ctx.spot - p.sc_em_mult * em) / step) * step
-    trend = ctx.d_trend if ctx.d_trend != 0 else ctx.h1_trend * 0
+    if not _vrp_ok(ctx, ctx.atm_iv, p):
+        return None
+    trend = ctx.d_trend
+    if trend < 0 and not p.sc_bear_side:
+        return None
     short_call = call_k if trend <= 0 else None
     short_put = put_k if trend >= 0 else None
     direction = BULL if trend > 0 else (BEAR if trend < 0 else NEUTRAL)
@@ -491,6 +527,12 @@ def _swing_credit(ctx: MarketContext, p: PlaybookParams) -> TradeIntent | None:
     )
 
 
+def _vrp_ok(ctx: MarketContext, iv: float | None, p: PlaybookParams) -> bool:
+    if p.vrp_min_ratio is None or iv is None or not ctx.hv20:
+        return True
+    return iv >= p.vrp_min_ratio * ctx.hv20
+
+
 def _swing_trend_lb(ctx: MarketContext, p: PlaybookParams, name: str) -> TradeIntent | None:
     """Daily breakout of the prior N-session range, held a few days as a debit spread."""
     lookback = TREND_LOOKBACKS[name]
@@ -515,7 +557,12 @@ def _swing_trend_lb(ctx: MarketContext, p: PlaybookParams, name: str) -> TradeIn
         direction = BULL
         stop = ctx.spot - p.st_stop_datr * ctx.d_atr
         target = None if p.st_target_r is None else ctx.spot + p.st_target_r * (ctx.spot - stop)
-    elif ctx.spot < lo - brk and ctx.d_trend <= -min_dt and ctx.h1_trend < 0:
+    elif (
+        not p.st_long_only
+        and ctx.spot < lo - brk
+        and ctx.d_trend <= -min_dt
+        and ctx.h1_trend < 0
+    ):
         if gate and ctx.regime != "TREND_DOWN":
             return None
         direction = BEAR
@@ -571,6 +618,7 @@ def _regime_credit(
     em_mult: float,
     exit_days_before_expiry: int,
     why: str,
+    vrp_gate: bool = False,
 ) -> TradeIntent | None:
     """Shared builder: defined-risk credit spread / condor ~em_mult expected moves out."""
     import math
@@ -581,7 +629,12 @@ def _regime_credit(
     if exp is None:
         return None
     dte = (exp - ctx.now.date()).days
-    em = ctx.spot * ctx.atm_iv / 100.0 * math.sqrt(dte / 365.0)
+    iv = ctx.atm_iv
+    if p.rp_term_iv:
+        iv = ctx.iv_for(exp) or ctx.atm_iv
+    if vrp_gate and not _vrp_ok(ctx, iv, p):
+        return None
+    em = ctx.spot * iv / 100.0 * math.sqrt(dte / 365.0)
     step = ctx.strike_step
     wing = max(4, round(p.rp_wing_em * em / step))
     short_call = math.ceil((ctx.spot + em_mult * em) / step) * step if direction != BULL else None
@@ -605,7 +658,7 @@ def _regime_credit(
         exit_days_before_expiry=exit_days_before_expiry,
         max_hold_days=p.rp_max_hold_days,
         min_expiry_dte=dte,
-        reason=f"{why}; regime {ctx.regime}, IV {ctx.atm_iv:.1f}, DTE {dte}, "
+        reason=f"{why}; regime {ctx.regime}, IV {iv:.1f}, DTE {dte}, "
         f"shorts {em_mult:.1f}x EM ({em:.0f}) out",
     )
 
@@ -622,6 +675,7 @@ def _monthly_condor(ctx: MarketContext, p: PlaybookParams) -> TradeIntent | None
         p.mc_em_mult,
         p.mc_exit_days_before_expiry,
         "Range regime: monthly iron condor",
+        vrp_gate=True,
     )
 
 
@@ -639,6 +693,50 @@ def _panic_put(ctx: MarketContext, p: PlaybookParams) -> TradeIntent | None:
         p.pp_em_mult,
         2,
         "High-vol selloff pausing: sell put spread into the fear",
+    )
+
+
+def _monthly_put(ctx: MarketContext, p: PlaybookParams) -> TradeIntent | None:
+    if ctx.regime != "TREND_UP":
+        return None
+    return _regime_credit(
+        "MONTHLY_PUT",
+        ctx,
+        p,
+        BULL,
+        p.tp_dte,
+        p.tp_em_mult,
+        p.mc_exit_days_before_expiry,
+        "Uptrend regime: monthly put spread below the market",
+        vrp_gate=True,
+    )
+
+
+def _crash_put(ctx: MarketContext, p: PlaybookParams) -> TradeIntent | None:
+    """Fast selloff extending: high-vol regime, below SMA50, fresh 20-session low, red day."""
+    if ctx.minutes_since_open < p.st_entry_min or ctx.dte is None or ctx.d_atr <= 0:
+        return None
+    if ctx.regime != "HIGH_VOL" or ctx.sma50 is None or ctx.d_low20 is None:
+        return None
+    if not (ctx.spot < ctx.sma50 and ctx.spot < ctx.d_low20 and ctx.spot < ctx.day_open):
+        return None
+    stop = ctx.spot + p.cp_stop_datr * ctx.d_atr
+    return TradeIntent(
+        strategy="CRASH_PUT",
+        underlying=ctx.symbol,
+        direction=BEAR,
+        structure="debit_spread",
+        spot=ctx.spot,
+        atr=ctx.d_atr,
+        stop_high=stop,
+        target=ctx.spot - p.cp_target_r * (stop - ctx.spot),
+        width_steps=p.st_width_steps,
+        holding="swing",
+        exit_days_before_expiry=1,
+        stop_on_close_only=True,
+        max_hold_days=p.cp_max_hold_days,
+        min_expiry_dte=p.st_expiry_min_dte,
+        reason=f"High-vol selloff making a fresh 20d low on a red day, d_ATR {ctx.d_atr:.0f}",
     )
 
 
@@ -801,6 +899,8 @@ STRATEGIES = {
     "MONTHLY_CONDOR": _monthly_condor,
     "PANIC_PUT": _panic_put,
     "BEAR_CALL": _bear_call,
+    "MONTHLY_PUT": _monthly_put,
+    "CRASH_PUT": _crash_put,
     "GAP_FADE": _gap_fade,
     "SWING_REVERSION": _swing_reversion,
     "RS_MOMENTUM": _rs_momentum,
@@ -830,6 +930,8 @@ ONE_SHOT_PER_DAY = {
     "MONTHLY_CONDOR",
     "PANIC_PUT",
     "BEAR_CALL",
+    "MONTHLY_PUT",
+    "CRASH_PUT",
 }
 
 
