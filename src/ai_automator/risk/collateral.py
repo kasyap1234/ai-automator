@@ -47,9 +47,8 @@ def compute_collateral_summary(
     else:
         liquid_collateral = effective_collateral * collateral_cfg.liquidbees_pct
 
-    positive_cash = max(0.0, snapshot.cash_balance_inr)
-    total_capital = max(0.0, effective_collateral + positive_cash)
-    cash_equiv = liquid_collateral + positive_cash
+    total_capital = max(0.0, effective_collateral + snapshot.cash_balance_inr)
+    cash_equiv = max(0.0, liquid_collateral + snapshot.cash_balance_inr)
     cash_equiv_ratio = (cash_equiv / total_capital) if total_capital > 0 else 0.0
 
     max_allowed = total_capital * (max_util_pct / 100.0)
@@ -74,6 +73,8 @@ def _validate_hedge_pair(
     sell_leg: TradeLeg,
     is_credit: bool,
 ) -> None:
+    if buy_leg.ratio != sell_leg.ratio:
+        raise ValueError("Spread legs must have equal ratios")
     if buy_leg.option_type != sell_leg.option_type:
         raise ValueError("Spread legs must share option_type (CE/PE)")
     if buy_leg.expiry != sell_leg.expiry:
@@ -97,6 +98,30 @@ def _validate_hedge_pair(
 
 def compute_defined_risk_and_reward(plan: TradePlan) -> tuple[float, float]:
     """Deterministically compute (risk_per_lot_inr, reward_per_lot_inr) for defined-risk plans."""
+    if any(leg.underlying != plan.underlying for leg in plan.legs):
+        raise ValueError("All legs must share the plan underlying")
+    if len({leg.exchange for leg in plan.legs}) > 1:
+        raise ValueError("All legs must share the same exchange")
+    if any(
+        not all(math.isfinite(v) for v in (leg.reference_price, leg.bid, leg.ask))
+        or ((leg.bid != 0 or leg.ask != 0) and not 0 < leg.bid <= leg.ask)
+        for leg in plan.legs
+    ):
+        raise ValueError("Missing, crossed or non-finite executable quotes")
+    # References may be midpoints. Risk must use the entry side of the market whenever
+    # quotes are provided; quote-less analytical plans retain their explicit reference.
+    plan = plan.model_copy(
+        update={
+            "legs": [
+                leg.model_copy(
+                    update={"reference_price": (leg.ask if leg.side == OrderSide.BUY else leg.bid)}
+                )
+                if leg.bid > 0 and leg.ask >= leg.bid
+                else leg
+                for leg in plan.legs
+            ]
+        }
+    )
     buys = [leg for leg in plan.legs if leg.side == OrderSide.BUY]
     sells = [leg for leg in plan.legs if leg.side == OrderSide.SELL]
 
@@ -113,7 +138,10 @@ def compute_defined_risk_and_reward(plan: TradePlan) -> tuple[float, float]:
         if unit_risk <= 0:
             raise ValueError("BUY_OPTION risk per unit must be positive")
         unit_reward = plan.estimated_reward_per_unit or 0.0
-        return round(unit_risk * leg.lot_size, 2), round(unit_reward * leg.lot_size, 2)
+        return (
+            round(unit_risk * leg.lot_size * leg.ratio, 2),
+            round(unit_reward * leg.lot_size * leg.ratio, 2),
+        )
 
     if plan.action == TradeAction.DEBIT_SPREAD:
         if len(buys) != 1 or len(sells) != 1:
@@ -128,8 +156,8 @@ def compute_defined_risk_and_reward(plan: TradePlan) -> tuple[float, float]:
         max_profit = max(0.0, width - net_debit)
         unit_reward = min(max_profit, plan.estimated_reward_per_unit or max_profit)
         return (
-            round(unit_risk * buy_leg.lot_size, 2),
-            round(unit_reward * buy_leg.lot_size, 2),
+            round(unit_risk * buy_leg.lot_size * buy_leg.ratio, 2),
+            round(unit_reward * buy_leg.lot_size * buy_leg.ratio, 2),
         )
 
     if plan.action == TradeAction.CREDIT_SPREAD:
@@ -147,13 +175,19 @@ def compute_defined_risk_and_reward(plan: TradePlan) -> tuple[float, float]:
         unit_risk = max_loss_unit
         unit_reward = min(net_credit, plan.estimated_reward_per_unit or net_credit)
         return (
-            round(unit_risk * buy_leg.lot_size, 2),
-            round(unit_reward * buy_leg.lot_size, 2),
+            round(unit_risk * buy_leg.lot_size * buy_leg.ratio, 2),
+            round(unit_reward * buy_leg.lot_size * buy_leg.ratio, 2),
         )
 
     if plan.action == TradeAction.IRON_FLY:
         if len(buys) != 2 or len(sells) != 2:
             raise ValueError("IRON_FLY requires 2 SELL legs and 2 protective BUY wings")
+        if len({leg.expiry for leg in plan.legs}) != 1:
+            raise ValueError("IRON_FLY legs must share the same expiry")
+        if len({leg.lot_size for leg in plan.legs}) != 1:
+            raise ValueError("IRON_FLY legs must share the same lot_size")
+        if len({leg.ratio for leg in plan.legs}) != 1:
+            raise ValueError("IRON_FLY legs must have equal ratios")
         ce_buys = [leg for leg in buys if leg.option_type == OptionType.CE]
         ce_sells = [leg for leg in sells if leg.option_type == OptionType.CE]
         pe_buys = [leg for leg in buys if leg.option_type == OptionType.PE]
@@ -162,6 +196,8 @@ def compute_defined_risk_and_reward(plan: TradePlan) -> tuple[float, float]:
             raise ValueError("IRON_FLY must have 1 CE pair and 1 PE pair")
         _validate_hedge_pair(ce_buys[0], ce_sells[0], is_credit=True)
         _validate_hedge_pair(pe_buys[0], pe_sells[0], is_credit=True)
+        if pe_sells[0].strike > ce_sells[0].strike:
+            raise ValueError("Short put strike cannot exceed short call strike")
         net_credit = sum(leg.reference_price for leg in sells) - sum(
             leg.reference_price for leg in buys
         )
@@ -176,7 +212,8 @@ def compute_defined_risk_and_reward(plan: TradePlan) -> tuple[float, float]:
         unit_risk = max_loss_unit
         unit_reward = min(net_credit, plan.estimated_reward_per_unit or net_credit)
         lot_size = buys[0].lot_size
-        return round(unit_risk * lot_size, 2), round(unit_reward * lot_size, 2)
+        ratio = buys[0].ratio
+        return round(unit_risk * lot_size * ratio, 2), round(unit_reward * lot_size * ratio, 2)
 
     general_actions = {
         TradeAction.IRON_CONDOR,

@@ -77,7 +77,11 @@ class RiskGate:
             )
 
         # 2. Kill-switch & daily drawdown check
-        drawdown_inr = max(0.0, -state.realized_pnl_inr) + max(0.0, -state.unrealized_pnl_inr)
+        drawdown_inr = (
+            max(0.0, -state.realized_pnl_inr)
+            + max(0.0, -state.unrealized_pnl_inr)
+            + max(0.0, -state.advisory_unrealized_pnl_inr)
+        )
         max_dd_inr = col.total_effective_capital_inr * (
             self.risk_cfg.max_daily_drawdown_pct / 100.0
         )
@@ -187,6 +191,8 @@ class RiskGate:
             )
 
         # 8. Defined-risk naked-short prohibition & spread validation
+        if any(not (0 < leg.bid <= leg.ask) for leg in plan.legs):
+            reasons.append("Entry requires positive, non-crossed bid/ask quotes on every leg")
         risk_per_lot = 0.0
         reward_per_lot = 0.0
         try:
@@ -220,11 +226,10 @@ class RiskGate:
                 buys = [leg for leg in plan.legs if leg.side == OrderSide.BUY]
                 sells = [leg for leg in plan.legs if leg.side == OrderSide.SELL]
                 if len(buys) == 1 and len(sells) == 1:
-                    net_debit = buys[0].reference_price - sells[0].reference_price
                     width = abs(buys[0].strike - sells[0].strike)
-                    max_profit = max(0.0, width - net_debit)
-                    if net_debit > 0:
-                        expiry_rr = round(max_profit / net_debit, 3)
+                    max_profit = max(0.0, width * buys[0].lot_size * buys[0].ratio - risk_per_lot)
+                    if risk_per_lot > 0:
+                        expiry_rr = round(max_profit / risk_per_lot, 3)
                         computed_rr = max(structural_rr, expiry_rr)
 
             credit_actions = {
@@ -321,9 +326,10 @@ class RiskGate:
                 buys = [leg for leg in plan.legs if leg.side == OrderSide.BUY]
                 sells = [leg for leg in plan.legs if leg.side == OrderSide.SELL]
                 if len(buys) == 1 and len(sells) == 1:
-                    net_debit = buys[0].reference_price - sells[0].reference_price
                     width = abs(buys[0].strike - sells[0].strike)
-                    expiry_max_profit_per_lot = max(0.0, width - net_debit) * buys[0].lot_size
+                    expiry_max_profit_per_lot = max(
+                        0.0, width * buys[0].lot_size * buys[0].ratio - risk_per_lot
+                    )
                     effective_reward_per_lot = max(reward_per_lot, expiry_max_profit_per_lot)
             total_expected_reward = effective_reward_per_lot * approved_lots
             est_charges = estimate_plan_roundtrip_charges_inr(plan, lots=approved_lots)

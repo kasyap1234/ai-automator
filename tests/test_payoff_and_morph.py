@@ -143,4 +143,5 @@ async def test_risk_gate_and_ratio_butterfly_execution() -> None:
     )
     verdict = gate.evaluate_entry(plan, account, DailyRiskState(trading_date=now.date()), [], now)
     assert verdict.approved is True
-    assert verdict.computed_rr == pytest.approx(4.0)
+    # Executable debit: 180.5 - 2*109.5 + 60.5 = 22, not the 20-point midpoint.
+    assert verdict.computed_rr == pytest.approx(3.545)

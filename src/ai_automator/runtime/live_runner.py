@@ -398,11 +398,17 @@ class LiveTradingDaemon:
                     "mode": "advisory",
                     "paused": self.orchestrator.paused_entries,
                     "tracked_open": len(self.orchestrator.advisory_tracker.get_open_tracked()),
+                    "reserved_advisories": [
+                        {"id": a.advisory_id, "underlying": a.underlying, "status": a.status}
+                        for a in self.orchestrator.advisory_tracker.get_open_tracked()
+                    ],
+                    "pending_alerts": len(self.orchestrator.advisory_tracker.pending_alerts()),
                 }
             ),
             "pause": self._pause_entries,
             "resume": self._resume_entries,
             "took": self.orchestrator.advisory_tracker.mark_user_took,
+            "closed": self.orchestrator.confirm_advisory_close,
         }
         for upd in updates:
             self._telegram_offset = max(self._telegram_offset, int(upd["update_id"]) + 1)

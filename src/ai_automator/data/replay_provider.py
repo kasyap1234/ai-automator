@@ -9,6 +9,7 @@ from pathlib import Path
 import pandas as pd
 
 from ai_automator.data.provider import MarketDataProvider, ensure_ist_datetime
+from ai_automator.execution_models import QuoteTick
 from ai_automator.models import (
     MarketBreadth,
     OptionChainSnapshot,
@@ -299,6 +300,28 @@ class ParquetReplayProvider(MarketDataProvider):
             expiry=expiry,
             contracts=contracts,
         )
+
+    async def get_quotes(self, symbols: list[str]) -> dict[str, QuoteTick]:
+        """Recorded leg marks available at the replay clock, never future snapshots."""
+        if self._chains.empty:
+            return {}
+        rows = (
+            self._chains[
+                self._chains["contract_symbol"].isin(symbols)
+                & (self._chains["timestamp"] <= self._effective_ts(None))
+            ]
+            .sort_values("timestamp")
+            .drop_duplicates("contract_symbol", keep="last")
+        )
+        return {
+            str(r["contract_symbol"]): QuoteTick(
+                symbol=str(r["contract_symbol"]),
+                bid=float(r["bid"]),
+                ask=float(r["ask"]),
+                ltp=float(r["ltp"]),
+            )
+            for _, r in rows.iterrows()
+        }
 
     async def get_market_breadth(
         self,

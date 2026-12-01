@@ -547,8 +547,8 @@ class UpstoxDataProvider(MarketDataProvider):
         ask = float(sell_levels[0].get("price") or 0.0) if sell_levels else 0.0
         return QuoteTick(
             symbol=symbol,
-            bid=bid if bid > 0 else ltp,
-            ask=ask if ask > 0 else ltp,
+            bid=bid,
+            ask=ask,
             ltp=ltp,
             tick_size=0.05,
         )
@@ -583,8 +583,8 @@ class UpstoxDataProvider(MarketDataProvider):
                 ask = float(sell[0].get("price") or 0.0) if sell else 0.0
                 out[sym] = QuoteTick(
                     symbol=sym,
-                    bid=bid if bid > 0 else ltp,
-                    ask=ask if ask > 0 else ltp,
+                    bid=bid,
+                    ask=ask,
                     ltp=ltp,
                     tick_size=0.05,
                 )

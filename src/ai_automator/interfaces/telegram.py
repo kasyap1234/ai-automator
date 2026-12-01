@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
@@ -42,6 +43,7 @@ class StrategyAdvisory(BaseModel):
     """Structured final strategy broadcast sent via Telegram in advisory mode."""
 
     timestamp: datetime
+    advisory_id: int | None = None
     regime: str
     underlying: str
     should_trade: bool
@@ -86,12 +88,15 @@ def entry_cash_per_unit(legs: list[dict[str, Any]]) -> float | None:
     (-). Negative = net debit paid. None when a leg has no two-sided quote."""
     total = 0.0
     for leg in legs:
+        bid, ask = float(leg.get("bid") or 0.0), float(leg.get("ask") or 0.0)
+        if not (math.isfinite(bid) and math.isfinite(ask) and 0 < bid <= ask):
+            return None
         ratio = int(leg.get("ratio", 1) or 1)
         if leg.get("side") == "SELL":
-            px = float(leg.get("bid") or 0.0)
+            px = bid
             total += px * ratio
         else:
-            px = float(leg.get("ask") or 0.0)
+            px = ask
             total -= px * ratio
         if px <= 0:
             return None
@@ -196,6 +201,8 @@ def format_strategy_advisory(advisory: StrategyAdvisory) -> str:
         f"Regime: {_code(advisory.regime)} | Strategy: {_code(advisory.action)} "
         f"({md_escape(advisory.direction)})",
     ]
+    if advisory.advisory_id is not None:
+        lines.append(f"Advisory ID: `{advisory.advisory_id}` (use /status for reserved exposure)")
     if advisory.should_trade:
         rr_txt = f"{advisory.computed_rr:.2f}" if advisory.computed_rr is not None else "N/A"
         qty_txt = f" ({advisory.total_quantity} qty)" if advisory.total_quantity > 0 else ""
@@ -424,11 +431,11 @@ class TelegramNotifier(AlertNotifier):
         parts = cmd.lstrip("/").split() if cmd else []
         # in groups Telegram sends "/status@MyBot": drop the bot mention
         key = parts[0].split("@", 1)[0].lower() if parts else ""
-        if key == "took":
-            fn = handlers.get("took")
+        if key in {"took", "closed"}:
+            fn = handlers.get(key)
             if fn is None:
-                return "No handler registered for /took"
-            arg = parts[1] if len(parts) > 1 else None
+                return f"No handler registered for /{key}"
+            arg = " ".join(parts[1:]) if len(parts) > 1 else None
             res = fn(arg)
             if hasattr(res, "__await__"):
                 res = await res

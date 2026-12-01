@@ -13,6 +13,7 @@ from datetime import date, datetime
 import pandas as pd
 
 from ai_automator.backtest.engine import INDEX_SYMBOLS, build_plan_from_intent
+from ai_automator.config import LiquidityConfig
 from ai_automator.data.provider import MarketDataProvider
 from ai_automator.execution_models import TradePlan
 from ai_automator.strategies.features import MarketContext, build_context
@@ -61,6 +62,7 @@ def chain_to_frame(snapshots: list) -> pd.DataFrame:
                     "bid": c.bid,
                     "ask": c.ask,
                     "oi": c.oi,
+                    "volume": c.volume,
                     "iv": c.iv,
                     "delta": c.delta,
                     "lot_size": c.lot_size,
@@ -78,10 +80,12 @@ class RulesDecisionEngine:
         provider: MarketDataProvider,
         params: PlaybookParams | None = None,
         events: list[EventWindow] | None = None,
+        liquidity: LiquidityConfig | None = None,
     ) -> None:
         self.provider = provider
         self.params = params or PlaybookParams()
         self.events = events or []
+        self.liquidity = liquidity or LiquidityConfig()
         self._day: date | None = None
         self.memory = DayMemory()
 
@@ -195,6 +199,24 @@ class RulesDecisionEngine:
                 if not violations:
                     plan = build_plan_from_intent(intent, chain, pd.Timestamp(now))
                     if plan is not None:
+                        # Validate the selected hedge legs, not merely ATM liquidity. Keep
+                        # selection and strategy rules unchanged; an unsafe basket is rejected.
+                        for leg in plan.legs:
+                            rows = chain[chain["contract_symbol"] == leg.symbol]
+                            mid = (leg.bid + leg.ask) / 2
+                            if (
+                                rows.empty
+                                or leg.bid <= 0
+                                or leg.ask < leg.bid
+                                or mid <= 0
+                                or (leg.ask - leg.bid) / mid * 100
+                                > self.liquidity.max_bid_ask_spread_pct
+                                or int(rows.iloc[0]["oi"]) < self.liquidity.min_atm_oi
+                                or int(rows.iloc[0]["volume"]) < self.liquidity.min_atm_volume
+                            ):
+                                violations.append(
+                                    f"Selected leg {leg.symbol} fails liquidity checks"
+                                )
                         plan = plan.model_copy(
                             update={
                                 "product": "NRML" if intent.holding == "swing" else "MIS",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import sqlite3
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -87,9 +88,10 @@ class FakeUpstox(MarketDataProvider):
                         strike=float(k),
                         option_type=ot,
                         ltp=round(px, 2),
-                        bid=round(max(0.05, px - 0.5), 2),
-                        ask=round(px + 0.5, 2),
+                        bid=px * 0.9975,
+                        ask=px * 1.0025,
                         oi=100_000,
+                        volume=10_000,
                         iv=15.0,
                         lot_size=65,
                     )
@@ -159,17 +161,13 @@ async def test_rules_cycle_sends_tracks_and_exits_on_premium(tmp_path: Path) -> 
     again = await orch.run_decision_cycle(now_ist=NOW + timedelta(minutes=30), render_charts=False)
     assert again.advisories == []
 
-    # next morning: option prices decayed. Before the intraday feed has a closed bar for
-    # today, nothing is judged on yesterday's close.
+    # Missing today's spot must not suppress premium exits; no spot stop is inferred
+    # from yesterday's close. Telegram failure must survive a fresh orchestrator.
     for leg in swing.legs:
         provider.quotes[leg["symbol"]] = QuoteTick(
             symbol=leg["symbol"], bid=0.05, ask=0.05, ltp=0.05
         )
     nxt = datetime(2026, 11, 27, 10, 0, 10, tzinfo=IST)
-    assert await orch.check_advisory_alerts(nxt) == []
-
-    friday = _intraday([nxt.date()], 5, nxt)
-    provider.frames["5m"] = pd.concat([provider.frames["5m"], friday])
     # Telegram down: the exit alert is kept and re-sent on the next check, not lost
     fail = {"on": True}
     real_handler = tg
@@ -185,13 +183,30 @@ async def test_rules_cycle_sends_tracks_and_exits_on_premium(tmp_path: Path) -> 
     assert any(
         a.title.startswith("PREMIUM TARGET") and a.advisory_id == swing.advisory_id for a in alerts
     )
-    assert len(sent) == n_before and orch._unsent_alerts
-    fail["on"] = False
-    await orch.check_advisory_alerts(nxt + timedelta(seconds=30))
-    assert len(sent) == n_before + len(alerts) and not orch._unsent_alerts
-    # the close was fed to the daily risk state (attempts/day, consecutive losses)
+    assert len(sent) == n_before and orch.advisory_tracker.pending_alerts()
+    assert orch.advisory_tracker.get_advisory(swing.advisory_id).status == "EXIT_REQUESTED"
+    assert any(p.plan_id == f"ADV-{swing.advisory_id}" for p in orch._tracked_as_positions(nxt))
     state = orch.risk_store.load_daily_state(nxt.date())
+    assert state.realized_pnl_inr == 0 and state.symbol_attempts == {}
+
+    restarted = _rules_orch(tmp_path, sent)
+    restarted.wall_clock = lambda: nxt
+    # Retry from SQLite, not the previous process's in-memory retry list.
+    await restarted.check_advisory_alerts(nxt + timedelta(seconds=30))
+    assert len(sent) == n_before + len(alerts)
+    assert not restarted.advisory_tracker.pending_alerts()
+    blocked = await restarted.run_decision_cycle(nxt, render_charts=False)
+    assert not blocked.advisories and "unresolved" in blocked.notes[0]
+    # Even a premium target is not a realized win; actual NET broker P&L decides.
+    for alert in alerts:
+        assert "Confirmed" in restarted.confirm_advisory_close(f"{alert.advisory_id} -2600")
+        assert "already closed" in restarted.confirm_advisory_close(f"{alert.advisory_id} 9999")
+    state = restarted.risk_store.load_daily_state(nxt.date())
     assert state.symbol_attempts.get("NIFTY", 0) == len(alerts)
+    assert state.realized_pnl_inr == -2600 * len(alerts)
+    assert state.consecutive_losses == len(alerts)
+    assert restarted.advisory_tracker.get_advisory(swing.advisory_id).outcome == "LOSS"
+    await restarted.notifier.close()
     await orch.notifier._client.aclose()
     await client.aclose()
 
@@ -245,6 +260,8 @@ async def test_stop_on_a_later_day_survives_day_roll_for_checklist_c4(tmp_path: 
 
 def _rules_orch(tmp_path: Path, sent: list[str], **risk) -> TradingEngineOrchestrator:
     cfg = AppConfig()
+    cfg.upstox.paper_cash_inr = 400_000
+    cfg.upstox.paper_collateral_inr = 0
     cfg.runtime.decision_engine = "rules"
     cfg.runtime.rules_symbols = ["NIFTY"]
     cfg.telegram.enabled = True
@@ -300,3 +317,122 @@ async def test_swing_window_from_1515_rejects_an_earlier_positional_entry(tmp_pa
     res = await orch.run_decision_cycle(now_ist=NOW, render_charts=False)  # 14:45
     assert res.advisories == [] and sent == []
     assert any("outside swing entry window 15:15-15:20" in n for n in res.notes), res.notes
+
+
+@pytest.mark.asyncio
+async def test_uncertain_entry_is_reserved_before_send_and_not_replayed(tmp_path, monkeypatch):
+    sent = []
+    orch = _rules_orch(tmp_path, sent)
+
+    async def timeout_after_accept(advisory):
+        # Model Telegram accepting a message but the response being lost.
+        sent.append(advisory.advisory_id)
+        raise httpx.ReadTimeout("response lost")
+
+    monkeypatch.setattr(orch.notifier, "send_strategy_advisory", timeout_after_accept)
+    result = await orch.run_decision_cycle(NOW, render_charts=False)
+    assert not result.advisories and len(sent) == 1
+    (reserved,) = orch.advisory_tracker.get_open_tracked()
+    assert reserved.advisory_id == sent[0] and reserved.status == "ENTRY_UNCONFIRMED"
+    restarted = _rules_orch(tmp_path, sent)
+    result = await restarted.run_decision_cycle(NOW, render_charts=False)
+    assert not result.advisories and len(sent) == 1
+    restarted.wall_clock = lambda: NOW
+    # Only after checking broker and confirming no fill can the reservation be released.
+    assert "Confirmed" in restarted.confirm_advisory_close(f"{reserved.advisory_id} 0")
+    assert restarted.advisory_tracker.get_open_tracked() == []
+    await orch.notifier.close()
+    await restarted.notifier.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", ["wide", "oi", "volume"])
+async def test_selected_leg_liquidity_is_not_bypassed(tmp_path, bad, monkeypatch):
+    sent = []
+    orch = _rules_orch(tmp_path, sent)
+    get_chain = orch.provider.get_option_chain
+
+    async def illiquid(*args, **kwargs):
+        snap = await get_chain(*args, **kwargs)
+        updates = {"oi": 0} if bad == "oi" else {"volume": 0}
+        if bad == "wide":
+            return snap.model_copy(
+                update={
+                    "contracts": [c.model_copy(update={"ask": c.bid * 2}) for c in snap.contracts]
+                }
+            )
+        return snap.model_copy(
+            update={"contracts": [c.model_copy(update=updates) for c in snap.contracts]}
+        )
+
+    monkeypatch.setattr(orch.provider, "get_option_chain", illiquid)
+    result = await orch.run_decision_cycle(NOW, render_charts=False)
+    assert not result.advisories and not sent
+    assert any("liquidity" in n for n in result.notes)
+    await orch.notifier.close()
+
+
+def test_close_confirmation_is_atomic_and_loss_drives_daily_limits(tmp_path):
+    from test_live_alerting_fixes import _credit_advisory
+
+    orch = _rules_orch(tmp_path, [])
+    orch.wall_clock = lambda: NOW
+    advisory = _credit_advisory(approved_lots=1, max_loss_cap_inr=10_400, target_price=24_100)
+    ident = orch.advisory_tracker.record_advisory(advisory, 24_000)
+    # Spot up, option spread down: a spot target is not a monetary WIN.
+    orch.advisory_tracker.evaluate_live_alerts(
+        {"NIFTY": 24_100},
+        NOW,
+        leg_quotes={
+            "NIFTY_23300_PE": QuoteTick(symbol="long", bid=20, ask=21, ltp=20),
+            "NIFTY_23500_PE": QuoteTick(symbol="short", bid=100, ask=101, ltp=100),
+        },
+    )
+    for invalid in (f"{ident} nan", f"{ident} inf", "bad", f"{ident} -1 extra"):
+        assert "Usage:" in orch.confirm_advisory_close(invalid)
+    with sqlite3.connect(orch.risk_store.db_path) as conn:
+        conn.execute("""CREATE TRIGGER fail_close BEFORE UPDATE OF confirmed_pnl_inr
+                     ON tracked_advisories BEGIN SELECT RAISE(ABORT, 'disk failure'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="disk failure"):
+        orch.confirm_advisory_close(f"{ident} -45000")
+    assert orch.risk_store.load_daily_state(NOW.date()).realized_pnl_inr == 0
+    assert orch.advisory_tracker.get_advisory(ident).status != "CLOSED"
+    with sqlite3.connect(orch.risk_store.db_path) as conn:
+        conn.execute("DROP TRIGGER fail_close")
+    assert "Confirmed" in orch.confirm_advisory_close(f"{ident} -45000")
+    state = orch.risk_store.load_daily_state(NOW.date())
+    assert state.realized_pnl_inr == -45000 and state.kill_switch_active
+    assert state.consecutive_losses == 1 and state.symbol_attempts == {"NIFTY": 1}
+    assert orch.advisory_tracker.get_advisory(ident).outcome == "LOSS"
+    # Restart and next-day repeated acknowledgments cannot double-count the same money.
+    restarted = _rules_orch(tmp_path, [])
+    restarted.wall_clock = lambda: NOW + timedelta(days=1)
+    assert "already closed" in restarted.confirm_advisory_close(f"{ident} -45000")
+    assert (
+        restarted.risk_store.load_daily_state((NOW + timedelta(days=1)).date()).realized_pnl_inr
+        == 0
+    )
+    assert restarted._get_account_snapshot(NOW).cash_balance_inr == 355_000
+
+
+@pytest.mark.asyncio
+async def test_unmarked_or_losing_open_book_cannot_evade_loss_guard(tmp_path):
+    from test_trade_review_fixes import MIDCP_LEGS, _midcp_advisory
+
+    sent = []
+    orch = _rules_orch(tmp_path, sent)
+    orch.advisory_tracker.record_advisory(_midcp_advisory(approved_lots=10), 14514.8)
+    result = await orch.run_decision_cycle(NOW, render_charts=False)
+    assert not sent and "missing executable" in result.notes[0]
+    orch.provider.quotes = {
+        MIDCP_LEGS[0]["symbol"]: QuoteTick(symbol="long", bid=300, ask=301, ltp=300),
+        MIDCP_LEGS[1]["symbol"]: QuoteTick(symbol="short", bid=250, ask=251, ltp=250),
+    }
+    result = await orch.run_decision_cycle(NOW, render_charts=False)
+    # Debit 98.70 -> close value 49: -49.70 * 120 * 10 = -59,640, not zero or spot R.
+    state = orch.risk_store.load_daily_state(NOW.date())
+    assert state.advisory_unrealized_pnl_inr == -59_640 and state.realized_pnl_inr == 0
+    assert not sent and not result.advisories
+    assert any("Daily drawdown" in n for n in result.notes)
+    assert orch._get_account_snapshot(NOW).cash_balance_inr == 340_360
+    await orch.notifier.close()

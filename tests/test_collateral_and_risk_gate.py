@@ -99,6 +99,8 @@ def _debit_spread_good_rr() -> TradePlan:
                 side=OrderSide.BUY,
                 lot_size=25,
                 reference_price=150.0,
+                bid=150.0,
+                ask=150.0,
             ),
             TradeLeg(
                 symbol="NIFTY_24200_CE",
@@ -109,6 +111,8 @@ def _debit_spread_good_rr() -> TradePlan:
                 side=OrderSide.SELL,
                 lot_size=25,
                 reference_price=70.0,
+                bid=70.0,
+                ask=70.0,
             ),
         ],
         # Net debit = 80, width = 200 -> max profit = 120 -> RR = 1.5 (>= 1.2)
@@ -392,6 +396,8 @@ def test_risk_gate_intraday_buy_option_rr_and_floor_and_debit_spread_rr() -> Non
                 side=OrderSide.BUY,
                 lot_size=25,
                 reference_price=200.0,
+                bid=199.5,
+                ask=200.5,
             )
         ],
         invalidation_price_low=23920.0,
@@ -435,7 +441,9 @@ def test_risk_gate_intraday_buy_option_rr_and_floor_and_debit_spread_rr() -> Non
             "plan_id": "PLN-DEBIT-POOR",
             "legs": [
                 _debit_spread_good_rr().legs[0].model_copy(update={"reference_price": 150.0}),
-                _debit_spread_good_rr().legs[1].model_copy(update={"reference_price": 40.0}),
+                _debit_spread_good_rr()
+                .legs[1]
+                .model_copy(update={"reference_price": 40.0, "bid": 40.0, "ask": 40.0}),
             ],
             "estimated_reward_per_unit": 90.0,
         }
@@ -472,6 +480,8 @@ def test_estimate_plan_roundtrip_charges_and_cost_to_reward_gate() -> None:
                 side=OrderSide.BUY,
                 lot_size=25,
                 reference_price=40.0,
+                bid=39.5,
+                ask=40.5,
             )
         ],
         invalidation_price_low=23950.0,
@@ -502,3 +512,77 @@ def test_risk_gate_enforces_daily_trade_cap() -> None:
     verdict = gate.evaluate_entry(_debit_spread_good_rr(), _account(), state, [], now)
     assert verdict.approved is False
     assert any("Daily trade cap (2) reached" in r for r in verdict.reasons)
+
+
+def test_credit_risk_uses_executable_prices_and_exact_hedge_quantities() -> None:
+    plan = _credit_spread()
+    short, long = plan.legs
+    plan = plan.model_copy(
+        update={
+            "legs": [
+                short.model_copy(update={"lot_size": 65, "bid": 100, "ask": 140}),
+                long.model_copy(update={"lot_size": 65, "bid": 20, "ask": 60}),
+            ],
+            "position_size_scale": 0.98,
+        }
+    )
+    # Midpoint credit is 80, but a touch entry collects only 40; loss is 160*65.
+    assert compute_defined_risk_and_reward(plan) == (10_400, 2600)
+    now = datetime(2026, 11, 26, 10, 30, tzinfo=IST)
+    gate = RiskGate(
+        RiskConfig(
+            max_risk_per_trade_pct=7, max_daily_drawdown_pct=10.5, min_credit_risk_reward=0.1
+        ),
+        CollateralConfig(),
+        ExecutionConfig(),
+    )
+    verdict = gate.evaluate_entry(
+        plan,
+        AccountMarginSnapshot(timestamp=now, cash_balance_inr=400_000),
+        DailyRiskState(trading_date=now.date()),
+        [],
+        now,
+    )
+    assert verdict.approved and verdict.approved_lots == 2
+    assert verdict.max_loss_cap_inr == 20_800  # <= 27,440 weighted budget; 3 lots is not
+    doubled = plan.model_copy(
+        update={"legs": [leg.model_copy(update={"ratio": 2}) for leg in plan.legs]}
+    )
+    assert compute_defined_risk_and_reward(doubled) == (20_800, 5200)
+    unhedged = plan.model_copy(
+        update={"legs": [plan.legs[0].model_copy(update={"ratio": 2}), plan.legs[1]]}
+    )
+    with pytest.raises(ValueError, match="equal ratios"):
+        compute_defined_risk_and_reward(unhedged)
+    mixed = plan.model_copy(
+        update={"legs": [plan.legs[0], plan.legs[1].model_copy(update={"underlying": "BANKNIFTY"})]}
+    )
+    with pytest.raises(ValueError, match="underlying"):
+        compute_defined_risk_and_reward(mixed)
+
+
+def test_negative_cash_reduces_collateral_capital_and_headroom() -> None:
+    account = _account().model_copy(update={"cash_balance_inr": -100_000})
+    summary = compute_collateral_summary(account, CollateralConfig(), max_util_pct=80)
+    assert summary.total_effective_capital_inr == 800_000
+    assert summary.headroom_margin_inr == 640_000
+
+
+def test_risk_gate_rejects_quote_less_entry_and_invalid_iron_fly_hedges() -> None:
+    now = datetime(2026, 11, 26, 10, 30, tzinfo=IST)
+    gate = RiskGate(RiskConfig(), CollateralConfig(), ExecutionConfig())
+    plan = _debit_spread_good_rr()
+    plan = plan.model_copy(
+        update={"legs": [leg.model_copy(update={"bid": 0, "ask": 0}) for leg in plan.legs]}
+    )
+    verdict = gate.evaluate_entry(
+        plan, _account(), DailyRiskState(trading_date=now.date()), [], now
+    )
+    assert not verdict.approved and any("bid/ask" in r for r in verdict.reasons)
+    fly = _iron_fly_good_rr()
+    for update in ({"ratio": 2}, {"expiry": date(2026, 12, 10)}, {"lot_size": 65}):
+        invalid = fly.model_copy(
+            update={"legs": [fly.legs[0].model_copy(update=update), *fly.legs[1:]]}
+        )
+        with pytest.raises(ValueError):
+            compute_defined_risk_and_reward(invalid)

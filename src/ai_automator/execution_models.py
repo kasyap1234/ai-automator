@@ -149,6 +149,7 @@ class DailyRiskState(BaseModel):
     trading_date: date
     realized_pnl_inr: float = 0.0
     unrealized_pnl_inr: float = 0.0
+    advisory_unrealized_pnl_inr: float = 0.0  # conservative quote-based loss, not broker MTM
     consecutive_losses: int = Field(default=0, ge=0)
     kill_switch_active: bool = False
     kill_switch_reason: str = ""

@@ -239,6 +239,11 @@ def test_advisory_tracker_exit_trail_target_and_scorecard(tmp_path: Path) -> Non
     assert len(sl_alerts) == 1
     assert "SL HIT" in sl_alerts[0].title
 
+    # An instruction is not a realized result. Score only operator-confirmed net money.
+    assert tracker.get_recent_scorecard(as_of_date=t0.date()) == {}
+    RiskStateStore(tmp_path / "tracker.db")
+    assert tracker.confirm_closed(tgt_alerts[0].advisory_id, 500, t0, lambda state: state)
+    assert tracker.confirm_closed(sl_alerts[0].advisory_id, -700, t0, lambda state: state)
     scorecard = tracker.get_recent_scorecard(as_of_date=t0.date(), lookback_days=10)
     assert scorecard["total_scored_trades"] == 2
     assert scorecard["wins"] == 1

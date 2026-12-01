@@ -122,13 +122,45 @@ def test_tracker_premium_target_and_stop(tmp_path) -> None:
     win = {"NIFTY_23300_PE": _q(5.0, 6.0), "NIFTY_23500_PE": _q(23.0, 24.0)}
     (alert,) = tracker.evaluate_live_alerts({"NIFTY": 24_100.0}, t, leg_quotes=win)
     assert alert.title.startswith("PREMIUM TARGET")
-    assert tracker.get_open_tracked() == []
+    assert tracker.get_open_tracked()[0].status == "EXIT_REQUESTED"
+    assert tracker.get_open_tracked()[0].outcome == ""
 
     tracker.record_advisory(_credit_advisory(), entry_spot=24_000.0)
     # cost to close 121 (loss 81 >= 2 x 40 credit): stop, even with spot above the short
     loss = {"NIFTY_23300_PE": _q(60.0, 61.0), "NIFTY_23500_PE": _q(180.0, 181.0)}
     (alert,) = tracker.evaluate_live_alerts({"NIFTY": 23_600.0}, t, leg_quotes=loss)
     assert alert.title == "EXIT ALERT: NIFTY PREMIUM STOP" and alert.urgent
+
+
+@pytest.mark.parametrize("bid,ask", [(0, 0), (0, 10), (11, 10), (float("nan"), 10)])
+def test_missing_or_invalid_depth_does_not_create_premium_profit(tmp_path, bid, ask):
+    tracker = AdvisoryTracker(tmp_path / "t.db")
+    ident = tracker.record_advisory(_credit_advisory(), 24_000)
+    t = datetime(2026, 11, 27, 11, 0, tzinfo=IST)
+    quotes = {
+        "NIFTY_23300_PE": SimpleNamespace(bid=bid, ask=ask, ltp=5),
+        "NIFTY_23500_PE": SimpleNamespace(bid=10, ask=11, ltp=10),
+    }
+    assert tracker.evaluate_live_alerts({}, t, leg_quotes=quotes) == []
+    adv = tracker.get_advisory(ident)
+    assert adv.status == "OPEN" and adv.est_pnl_inr is None
+    # Even if all market data is missing, the expiry-day clock exit must be emitted.
+    expiry_ident = tracker.record_advisory(_credit_advisory(expiry="2026-11-27"), 24_000)
+    (alert,) = tracker.evaluate_live_alerts({}, t, leg_quotes=quotes)
+    assert alert.advisory_id == expiry_ident and alert.title.startswith("POSITIONAL TIME EXIT")
+    adv = tracker.get_advisory(expiry_ident)
+    assert adv.status == "EXIT_REQUESTED" and adv.exit_spot is None and adv.outcome == ""
+
+
+def test_overdue_intraday_exposure_is_never_silently_closed(tmp_path):
+    tracker = AdvisoryTracker(tmp_path / "t.db")
+    ident = tracker.record_advisory(_credit_advisory(product="MIS"), 24_000)
+    t = datetime(2026, 11, 27, 9, 20, tzinfo=IST)
+    assert tracker.close_stale_intraday(t.date()) == 1
+    assert tracker.get_open_tracked(t.date())[0].advisory_id == ident
+    (alert,) = tracker.evaluate_live_alerts({}, t)
+    assert alert.title.startswith("EOD SQUAREOFF")
+    assert tracker.get_advisory(ident).status == "EXIT_REQUESTED"
 
 
 def test_swing_trend_target_also_judged_on_close(tmp_path) -> None:
@@ -252,7 +284,9 @@ async def test_upstox_batch_quotes_and_per_expiry_lots(tmp_path: Path) -> None:
     quotes = await prov.get_quotes(["NIFTY 24000 CE 01 DEC 26", "NIFTY 24000 PE 26 JAN 27"])
     ce = quotes["NIFTY 24000 CE 01 DEC 26"]
     assert (ce.bid, ce.ask) == (100.5, 101.5)
-    assert quotes["NIFTY 24000 PE 26 JAN 27"].bid == 50.0  # empty depth falls back to LTP
+    missing = quotes["NIFTY 24000 PE 26 JAN 27"]
+    assert missing.bid == missing.ask == 0.0  # LTP is not an executable market
+    assert missing.ltp == 50.0
     assert prov._lot_by_expiry[("NIFTY", date(2027, 1, 26))] == 65
     assert prov._lot_sizes["NIFTY"] == 75  # nearest expiry's lot is the default
     await client.aclose()
@@ -302,7 +336,7 @@ def test_small_account_min_one_lot_within_hard_cap() -> None:
         min_risk_reward=0.5,
         max_charges_to_reward_pct=50.0,
     )
-    risk_lot = (plan.legs[0].reference_price - plan.legs[1].reference_price) * 65
+    risk_lot = (plan.legs[0].ask - plan.legs[1].bid) * 65
     assert 400_000 * 0.07 * 0.2 < risk_lot < 400_000 * 0.07  # over budget, under the 7% cap
 
     off = RiskGate(RiskConfig(**base), CollateralConfig(), ExecutionConfig())

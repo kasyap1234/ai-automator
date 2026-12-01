@@ -90,6 +90,13 @@ async def test_telegram_notifier_auth_and_commands() -> None:
     # Authorized /pause command
     res_pause = await notifier.handle_incoming("999001", "/pause", {"pause": lambda: "paused"})
     assert res_pause == "paused"
+    # P&L confirmation takes an exact ID and signed rupee amount; authorization first.
+    confirmations = []
+    handlers = {"closed": lambda args: confirmations.append(args) or "confirmed"}
+    assert await notifier.handle_incoming("111111", "/closed 12 -2600", handlers) == "UNAUTHORIZED"
+    assert confirmations == []
+    assert await notifier.handle_incoming("999001", "/closed 12 -2600", handlers) == "confirmed"
+    assert confirmations == ["12 -2600"]
     # group chats (negative ids) address commands as /cmd@BotName
     group = TelegramNotifier(TelegramConfig(enabled=True), bot_token="t", chat_id="-1001234")
     assert (

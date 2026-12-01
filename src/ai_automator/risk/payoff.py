@@ -58,6 +58,13 @@ def analyze_legs_payoff(
     if not legs:
         return PayoffAnalysis(is_defined_risk=False, reason="No option legs provided")
 
+    if len({leg.underlying for leg in legs}) != 1:
+        return PayoffAnalysis(
+            is_defined_risk=False, reason="All legs must share the same underlying"
+        )
+    if len({leg.exchange for leg in legs}) != 1:
+        return PayoffAnalysis(is_defined_risk=False, reason="All legs must share the same exchange")
+
     lot_sizes = {leg.lot_size for leg in legs}
     if len(lot_sizes) != 1:
         return PayoffAnalysis(

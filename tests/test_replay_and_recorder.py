@@ -81,6 +81,9 @@ async def test_recorder_and_zero_lookahead_replay(tmp_path: Path) -> None:
     chain_t2 = await provider.get_option_chain("NIFTY", exp)
     assert chain_t2 is not None
     assert chain_t2.spot_price == 24035.0
+    quotes_t2 = await provider.get_quotes(["NIFTY_24000_CE", "UNKNOWN"])
+    assert set(quotes_t2) == {"NIFTY_24000_CE"}
+    assert quotes_t2["NIFTY_24000_CE"].ltp == 120
 
     # Advance clock to t3 -> now t3 becomes visible
     clock.advance_to(t3)
@@ -90,6 +93,7 @@ async def test_recorder_and_zero_lookahead_replay(tmp_path: Path) -> None:
     chain_t3 = await provider.get_option_chain("NIFTY", exp)
     assert chain_t3 is not None
     assert chain_t3.spot_price == 24080.0
+    assert (await provider.get_quotes(["NIFTY_24000_CE"]))["NIFTY_24000_CE"].ltp == 155
 
     # Today's daily bar only becomes visible after the 15:30 session close
     clock.advance_to(datetime(2026, 11, 26, 15, 45, tzinfo=IST))
