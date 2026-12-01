@@ -436,3 +436,31 @@ async def test_unmarked_or_losing_open_book_cannot_evade_loss_guard(tmp_path):
     assert any("Daily drawdown" in n for n in result.notes)
     assert orch._get_account_snapshot(NOW).cash_balance_inr == 340_360
     await orch.notifier.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("oi", "volume", "accepted"),
+    [
+        (100 * 65, 10 * 65, True),  # at the per-leg floor; far below the 50k ATM floor
+        (100 * 65 - 65, 10 * 65, False),  # 99 lots of OI
+        (100 * 65, 10 * 65 - 65, False),  # 9 lots traded
+    ],
+)
+async def test_selected_leg_floors_are_in_lots(tmp_path, monkeypatch, oi, volume, accepted):
+    sent = []
+    orch = _rules_orch(tmp_path, sent)
+    get_chain = orch.provider.get_option_chain
+
+    async def thin(*args, **kwargs):
+        snap = await get_chain(*args, **kwargs)
+        upd = {"oi": oi, "volume": volume}
+        return snap.model_copy(
+            update={"contracts": [c.model_copy(update=upd) for c in snap.contracts]}
+        )
+
+    monkeypatch.setattr(orch.provider, "get_option_chain", thin)
+    result = await orch.run_decision_cycle(NOW, render_charts=False)
+    assert bool(result.advisories) is accepted
+    assert any("liquidity" in n for n in result.notes) is not accepted
+    await orch.notifier.close()

@@ -928,8 +928,8 @@ def run_playbook_backtest(
                     cash = app_cfg.upstox.paper_cash_inr
                     if cfg.live_parity:
                         # live (RulesDecisionEngine): every selected leg must meet the spread
-                        # and OI floors. Volume is not checked: old bhavcopies count contracts,
-                        # newer ones and Upstox count units.
+                        # and per-leg OI floor. Volume is not checked here (old bhavcopies
+                        # count contracts, Upstox units); daily data only selects traded legs.
                         thin = []
                         for leg in plan.legs:
                             row = chain_df[chain_df["contract_symbol"] == leg.symbol]
@@ -938,7 +938,8 @@ def run_playbook_backtest(
                                 row.empty
                                 or mid <= 0
                                 or (leg.ask - leg.bid) / mid * 100 > liq.max_bid_ask_spread_pct
-                                or float(row["oi"].iloc[0]) < liq.min_atm_oi
+                                or float(row["oi"].iloc[0])
+                                < liq.min_leg_oi_lots * max(1, leg.lot_size)
                             ):
                                 thin.append(f"Selected leg {leg.symbol} fails liquidity checks")
                         if thin:

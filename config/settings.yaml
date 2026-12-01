@@ -22,6 +22,10 @@ liquidity:
   max_bid_ask_spread_pct: 1.5
   min_atm_oi: 50000
   min_atm_volume: 1000
+  # Each selected leg of a rules entry, wings included, in lots of that index (the ATM
+  # floors above are scanner-only; on far monthly wings they blocked most monthly trades)
+  min_leg_oi_lots: 100
+  min_leg_volume_lots: 10
   min_option_ltp: 5.0
   strike_window: 10  # menu must reach 8-10 strikes OTM for wider debit spreads
   min_abs_delta: 0.15

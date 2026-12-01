@@ -201,18 +201,19 @@ class RulesDecisionEngine:
                     if plan is not None:
                         # Validate the selected hedge legs, not merely ATM liquidity. Keep
                         # selection and strategy rules unchanged; an unsafe basket is rejected.
+                        liq = self.liquidity
                         for leg in plan.legs:
                             rows = chain[chain["contract_symbol"] == leg.symbol]
                             mid = (leg.bid + leg.ask) / 2
+                            lot = max(1, leg.lot_size)
                             if (
                                 rows.empty
                                 or leg.bid <= 0
                                 or leg.ask < leg.bid
                                 or mid <= 0
-                                or (leg.ask - leg.bid) / mid * 100
-                                > self.liquidity.max_bid_ask_spread_pct
-                                or int(rows.iloc[0]["oi"]) < self.liquidity.min_atm_oi
-                                or int(rows.iloc[0]["volume"]) < self.liquidity.min_atm_volume
+                                or (leg.ask - leg.bid) / mid * 100 > liq.max_bid_ask_spread_pct
+                                or int(rows.iloc[0]["oi"]) < liq.min_leg_oi_lots * lot
+                                or int(rows.iloc[0]["volume"]) < liq.min_leg_volume_lots * lot
                             ):
                                 violations.append(
                                     f"Selected leg {leg.symbol} fails liquidity checks"

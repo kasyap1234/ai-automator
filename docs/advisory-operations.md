@@ -39,7 +39,8 @@ settings are unchanged by the operational-safety fixes.
 - Risk sizing for quoted structures uses buys at ask and sells at bid. Spread ratios,
   instrument consistency, and selected-leg spread/OI/volume checks prevent under-hedged
   or illiquid baskets from bypassing validation. The live adapter applies the existing
-  configured OI/volume floors to **each selected leg**, including protective wings;
+  per-leg floors (`liquidity.min_leg_oi_lots`, `min_leg_volume_lots`, in lots) and the
+  bid/ask-spread cap to **each selected leg**, including protective wings;
   this can reject more entries without changing strategy selection or thresholds.
 - Open advisory loss at executable quotes is stored separately as
   `advisory_unrealized_pnl_inr`; it never overwrites broker/paper-position MTM or becomes
@@ -91,9 +92,9 @@ pre-market message on exchange holidays.
   `closed_max_dd_pct` / `closed_worst_day_inr` keep the old exit-date booking. Net P&L,
   win rate and profit factor are still per closed trade.
 - `EngineConfig.live_parity` (default on) applies the live entry controls: each selected leg
-  must pass the bid/ask-spread and OI floors (volume is not checked: old bhavcopies count
-  contracts), open-position losses count in the daily-drawdown gate, and realized plus open
-  losses reduce the sizing cash. Sizing still does not compound gains.
+  must pass the bid/ask-spread cap and `min_leg_oi_lots` (volume is not checked: old
+  bhavcopies count contracts), open-position losses count in the daily-drawdown gate, and
+  realized plus open losses reduce the sizing cash. Sizing still does not compound gains.
 - `EngineConfig.entry_fill="next_open"` fixes contracts and lots at the 15:15 decision and
   fills at the next session's open. The default (`"signal"`) still fills on the same daily
   close the signal was computed from, which includes the last 15 minutes of the session.

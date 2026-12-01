@@ -56,6 +56,12 @@ class LiquidityConfig(BaseModel):
     max_bid_ask_spread_pct: float = Field(default=1.5, gt=0.0, le=20.0)
     min_atm_oi: int = Field(default=50_000, ge=0)
     min_atm_volume: int = Field(default=1_000, ge=0)
+    # Every selected leg of a rules entry (incl. protective wings), in lots of that index so
+    # one rule fits NIFTY (65) and MIDCPNIFTY (120). The ATM floors above are for the scanner;
+    # applied to far monthly wings they rejected nearly every BANKNIFTY/FINNIFTY/MIDCPNIFTY
+    # monthly leg. Round values (OI >= 20x a 5-lot order), not tuned on backtest returns.
+    min_leg_oi_lots: int = Field(default=100, ge=0)
+    min_leg_volume_lots: int = Field(default=10, ge=0)
     min_option_ltp: float = Field(default=5.0, gt=0.0)
     strike_window: int = Field(default=5, ge=1, le=20)
     min_abs_delta: float = Field(default=0.15, ge=0.0, le=1.0)
