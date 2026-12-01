@@ -137,3 +137,22 @@ What this shows:
   pessimistic bound; the decision-print fill is optimistic. Neither is a verified live return.
 - Only forward results with confirmed fills (`/closed` P&L) and `compare-live` can settle
   which variant is better.
+
+### Per-leg floor in lots (deployed 2026-12-01, `liquidity.min_leg_oi_lots: 100`)
+
+The 50,000-unit OI floor was replaced on every selected leg by 100 lots of OI and 10 lots of
+volume (the 1.5% bid/ask cap still applies to every leg). The reason is executability, not
+returns: at the 2026-12-01 15:15 snapshot it let 85% of out-of-the-money BANKNIFTY monthly
+legs within 8% of spot pass instead of 33%, while FINNIFTY wings stay rejected on spread.
+Deployed configuration (new SWING_TREND, live parity, decision-print fill):
+
+| Period | %/yr / MTM DD / worst day | Trades | With the 50k floor |
+|---|---|---|---|
+| 2010-19 | 2.8 / 5.1 / -11.2k | 276 | 0.4 / 8.9 / -11.2k |
+| 2020-Jul24 | 22.9 / 7.1 / -19.0k | 505 | 23.1 / 7.8 / -19.0k |
+| Jul24-Nov26 | 7.4 / 12.2 / -15.2k | 200 | 9.2 / 5.9 / -15.2k |
+
+Mixed: better 2010-19, similar 2020-24, worse Jul24-Nov26 (MONTHLY_PUT -17k and SWING_TREND
+-10k on the extra trades, drawdown doubled). Daily data models every traded contract with a
+0.4% half-spread, so it cannot show which wings would really have filled; the floor was not
+changed to chase these numbers.
