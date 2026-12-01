@@ -95,3 +95,45 @@ risk the same combination made 14.0%/yr, but DD rose to 14.6%.
   more: live may exit a day earlier than the backtest around holidays.
 - SWING_TREND buys its spread on the ≥10 DTE expiry and flattens the session before expiry,
   so many 10-session holds end at that expiry exit.
+
+## Rerun after the measurement fixes (2026-12-01, later the same day)
+
+The tables above were measured before four corrections: daily mark-to-market (MTM) risk metrics,
+an NSE session calendar for time exits, pricing for legs that leave the daily strike window
+(a stale quote from another day made one March 2020 NIFTY 10500/10400 PE spread book
++INR 1.72 L on a 100-point width; most of the old 2020-24 SWING_TREND gain), and the live
+entry controls in the backtest (`live_parity`). Same settings, INR 4L, close-only stops,
+simple %/yr without idle interest. "old" = 3R target + 5 sessions, "new" = no target + 10.
+Max DD and worst day are now from daily MTM equity.
+
+| Period | Controls | old %/yr / DD / worst day | new %/yr / DD / worst day |
+|---|---|---|---|
+| 2010-19 | as before (no parity) | 7.1 / 12.9 / -24.7k | 9.9 / 12.7 / -24.7k |
+| 2020-Jul24 | as before | 30.9 / 12.4 / -34.7k | 30.2 / 14.0 / -34.6k |
+| Jul24-Nov26 | as before | 25.3 / 13.5 / -22.0k | 27.9 / 7.7 / -16.4k |
+| 2010-19 | live parity | 0.5 / 7.4 / -11.2k | 0.4 / 8.9 / -11.2k |
+| 2020-Jul24 | live parity | 24.5 / 7.8 / -19.0k | 23.1 / 7.8 / -19.0k |
+| Jul24-Nov26 | live parity | 9.9 / 5.0 / -15.2k | 9.2 / 5.9 / -15.2k |
+| Jul24-Nov26 | parity + next-open fill | 2.3 / 12.6 / -45.5k | 1.9 / 12.6 / -45.5k |
+| Jul24-Nov26 | next-open fill only | 7.9 / 15.5 / -56.6k | 9.0 / 15.5 / -56.6k |
+
+What this shows:
+
+- **The SWING_TREND change is not a robust improvement.** Without the live controls it wins
+  2010-19 and Jul24-Nov26 and roughly ties 2020-24 (the old 33.9 -> 41.5%/yr claim does not
+  survive the stale-quote fix). With the live controls it is slightly worse in every period.
+  The sleeve itself is small (13-19 trades per period under parity), so the sign of the
+  difference is not reliable either way. It stays live because it was requested; the cost
+  is longer overnight exposure and give-back of open profit, not larger initial risk.
+- **The live entry controls cut the book roughly in half.** The selected-leg OI floor
+  (`liquidity.min_atm_oi` = 50,000, applied to every leg including far wings since the
+  safety fixes) rejects most MONTHLY_CONDOR and many MONTHLY_PUT/SWING_TREND entries.
+  Removing only the OI floor restores about 28.6%/yr on Jul24-Nov26. Bhavcopy OI is end of
+  day, not the 15:15 figure live sees, so the live effect is approximate. This floor is now
+  enforced live; whether far wings need a separate, lower floor is an open decision.
+- **Daily-data results are very sensitive to entry timing.** Filling at the next open instead
+  of the decision print turns 25-28%/yr into 8-9%/yr (and 9-10 into ~2 with parity), with a
+  -45k to -57k worst day. Next-open adds overnight gap risk live entries do not have, so it is a
+  pessimistic bound; the decision-print fill is optimistic. Neither is a verified live return.
+- Only forward results with confirmed fills (`/closed` P&L) and `compare-live` can settle
+  which variant is better.
