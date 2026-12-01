@@ -260,3 +260,30 @@ def test_live_parity_liquidity_and_next_open_fill(tmp_path):
     assert r.trades
     # never filled on the 15:15 print the decision saw
     assert all((t.entry_time.hour, t.entry_time.minute) == (9, 15) for t in r.trades)
+
+
+def test_leg_missing_from_data_is_priced_at_todays_spot_not_a_stale_quote():
+    from types import SimpleNamespace
+
+    from ai_automator.backtest.engine import _mark_cost_to_close
+    from ai_automator.execution_models import OrderSide
+    from ai_automator.models import OptionType
+
+    snap = pd.Timestamp("2020-03-18 15:15", tz="Asia/Kolkata")
+    spot = pd.DataFrame({"close": [8_500.0]}, index=[snap])
+    pe = OptionType.PE
+    legs = [
+        SimpleNamespace(symbol="L", strike=10_500.0, option_type=pe, side=OrderSide.BUY),
+        SimpleNamespace(symbol="S", strike=10_400.0, option_type=pe, side=OrderSide.SELL),
+    ]
+    # both legs left the strike window; their last quotes are from different, older days
+    o = SimpleNamespace(
+        pos=SimpleNamespace(legs=legs, underlying="NIFTY"),
+        last_q={"L": (1_400.0, 1_410.0, 1_407.0), "S": (215.0, 217.0, 216.0)},
+    )
+    mkt = SimpleNamespace(
+        quote={}, closed=lambda *_a, **_k: spot, leg_half_spread=lambda _s, _v, _t: 10.0
+    )
+    value = _mark_cost_to_close(mkt, o, snap)
+    assert 0 <= value <= 100  # a 100-point put spread, deep in the money
+    assert value == pytest.approx(100 - 2 * 10.0)

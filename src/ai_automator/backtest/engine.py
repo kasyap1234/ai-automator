@@ -423,7 +423,29 @@ def _leg_quote(
     if q is not None:
         o.last_q[symbol] = q
         return q
-    return o.last_q.get(symbol)  # contract left the recorded strike window: last known quote
+    # The contract left the recorded strike window (daily data keeps strikes within 15% of
+    # spot), e.g. after a crash. A last quote from another day mixes days across legs and
+    # produced spreads worth far more than their width (NIFTY 10500/10400 PE, March 2020:
+    # +INR 1.72 L on a 100-point spread). That far from spot an option is worth about its
+    # intrinsic value at today's spot.
+    leg = next((x for x in o.pos.legs if x.symbol == symbol), None)
+    bars = mkt.closed(o.pos.underlying, "5m", snap, 1) if snap is not None else None
+    if (
+        leg is not None
+        and bars is not None
+        and not bars.empty
+        and bars.index[-1].date() == snap.date()
+    ):
+        spot = float(bars["close"].iloc[-1])
+        k = float(leg.strike)
+        val = max(0.0, spot - k) if leg.option_type == OptionType.CE else max(0.0, k - spot)
+        hs = (
+            mkt.leg_half_spread(o.pos.underlying, val, False)
+            if hasattr(mkt, "leg_half_spread")
+            else 0.05
+        )
+        return (max(0.05, val - hs), max(0.05, val) + hs, val)
+    return o.last_q.get(symbol)
 
 
 def _mark_cost_to_close(mkt: PlaybookMarket, o: _Open, snap: pd.Timestamp) -> float | None:
