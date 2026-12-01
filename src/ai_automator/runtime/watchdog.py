@@ -8,6 +8,7 @@ from typing import Literal
 from pydantic import BaseModel
 
 from ai_automator.config import RuntimeConfig
+from ai_automator.market_calendar import nse_calendar
 
 
 def _parse_hhmm(value: str) -> time:
@@ -36,7 +37,7 @@ class FeedWatchdog:
         now_t = now_ist.timetz().replace(tzinfo=None)
         today = now_ist.date()
 
-        weekday = now_ist.weekday() < 5
+        weekday = nse_calendar().is_session(today)  # NSE session (weekends/holidays off)
         # alert on outages only around market hours (Upstox maintenance windows at night and
         # weekends are not actionable); state is still tracked so recovery is reported
         in_session = weekday and time(8, 45) <= now_t <= time(15, 45)

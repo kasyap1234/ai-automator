@@ -90,15 +90,26 @@ On start the bot sends **"Advisory daemon online"**. Then on weekdays:
   Exit alerts include the estimated rupee P&L from live leg bid/ask (also saved as
   `est_pnl_inr` in `data/state.db`); "Spot R" only measures the spot move against the stop.
 
-Telegram commands from the configured chat: `/status`, `/pause`, `/resume`, `/took [SYMBOL]`.
+Telegram commands from the configured chat: `/status`, `/pause`, `/resume`, `/took [SYMBOL]`,
+`/closed ID NET_PNL_INR` (confirm you closed every leg of advisory ID, with the whole trade's
+net rupee P&L after charges; exposure stays reserved until then). See
+`docs/advisory-operations.md`.
+
+All schedules skip NSE holidays (list from Upstox's public holiday endpoint, refreshed daily
+into `data/market_holidays.json`; 2026 bundled). Positional time exits count NSE sessions.
 
 ## Before trading on the alerts
 
 - Position sizes assume `upstox.paper_cash_inr` + `upstox.paper_collateral_inr` in
   `config/settings.yaml` (now 5 L + 5 L). Set them to your real capital.
 - Every TAKE_TRADE alert is auto-tracked as if you took it (`runtime.auto_track_advisories`).
-- Updating: copy the new code, `uv sync --frozen --no-dev`, `sudo systemctl restart ai-automator`.
-  State (`data/state.db`) survives restarts; open positional advisories keep being tracked.
+- Updating: stop the service first (never run two versions against one `data/state.db`),
+  back up the DB with `python3 -c "import sqlite3; s=sqlite3.connect('data/state.db');
+  d=sqlite3.connect('data/state.db.bak-DATE'); s.backup(d)"`, keep a copy of the old code,
+  copy the new code, `uv sync --frozen --no-dev`, `sudo systemctl start ai-automator`.
+  State survives restarts; open positional advisories keep being tracked. New tables and
+  columns are added on first start; the previous code ignores them, so rollback is
+  restoring the old code (and, if needed, the DB backup).
 
 ## Live vs backtest comparison
 

@@ -18,6 +18,7 @@ from ai_automator.config import AppConfig
 from ai_automator.data.provider import IST, MarketDataProvider
 from ai_automator.data.recorder import SessionRecorder
 from ai_automator.interfaces.telegram import TelegramNotifier
+from ai_automator.market_calendar import load_cache, nse_calendar, refresh_from_upstox
 from ai_automator.models import (
     MarketBreadth,
     OptionChainSnapshot,
@@ -158,8 +159,8 @@ def build_sample_smoke_recording(target_dir: Path | str) -> tuple[Path, datetime
 
 
 def is_market_recording_window(now_ist: datetime) -> bool:
-    """Return True during NSE Mon-Fri market data capture window (09:10-15:35 IST)."""
-    if now_ist.weekday() >= 5:
+    """Return True during the NSE session data capture window (09:10-15:35 IST)."""
+    if not nse_calendar().is_session(now_ist.date()):
         return False
     t = now_ist.timetz().replace(tzinfo=None)
     return time(9, 10) <= t <= time(15, 35)
@@ -324,10 +325,22 @@ class LiveTradingDaemon:
         self._telegram_offset: int = 0
         self._startup_reconciled: bool = False
         self._due_decision_time: datetime | None = None
+        self._calendar_date: date | None = None
 
     @staticmethod
     def _is_trading_day(now_ist: datetime) -> bool:
-        return now_ist.weekday() < 5
+        return nse_calendar().is_session(now_ist.date())
+
+    HOLIDAY_CACHE = "data/market_holidays.json"
+
+    async def _refresh_calendar(self, now_ist: datetime) -> None:
+        """Once a day: NSE holidays from Upstox (public endpoint), cached for restarts."""
+        if self._calendar_date == now_ist.date():
+            return
+        self._calendar_date = now_ist.date()
+        await asyncio.to_thread(
+            refresh_from_upstox, self.config.upstox.base_url, self.HOLIDAY_CACHE
+        )
 
     # seconds after a 15m boundary before deciding: lets the feed finalise the last bar
     SLOT_SETTLE_SECONDS = 20
@@ -370,7 +383,7 @@ class LiveTradingDaemon:
     def _in_alert_window(now_ist: datetime) -> bool:
         """Exit alerts only while NSE is open: off-hours prices are stale and positional
         time exits must fire at the open / 15:00, not at midnight or on a weekend."""
-        if now_ist.weekday() >= 5:
+        if not nse_calendar().is_session(now_ist.date()):
             return False
         t = now_ist.timetz().replace(tzinfo=None)
         return time(9, 15) <= t <= time(15, 30)
@@ -493,6 +506,7 @@ class LiveTradingDaemon:
 
     async def run(self, stop_event: asyncio.Event | None = None) -> None:
         stop = stop_event or asyncio.Event()
+        load_cache(self.HOLIDAY_CACHE)
         try:
             await self.orchestrator.startup_check(datetime.now(tz=IST))
             self._startup_reconciled = True
@@ -507,6 +521,10 @@ class LiveTradingDaemon:
 
         while not stop.is_set():
             now_ist = datetime.now(tz=IST)
+            try:
+                await self._refresh_calendar(now_ist)
+            except Exception as exc:
+                logger.warning("Holiday calendar refresh failed: %s", exc)
             if not self._startup_reconciled and tick % 12 == 0:
                 try:
                     if await self.orchestrator.provider.ping():

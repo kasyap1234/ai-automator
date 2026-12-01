@@ -68,5 +68,36 @@ those historical broker exits happened, reconstruct fills, or repair historical 
 state automatically. New columns and the outbox are additive on first initialization;
 test the upgrade on a copy first. The old daemon does not understand the new statuses.
 
-Backtest daily-equity/Sharpe/drawdown methodology and daily-data timing approximations
-are not fixed by this pass. Old performance claims must not be treated as revalidated.
+## Exchange calendar (since 2026-12-01)
+
+Positional time exits count NSE F&O sessions, not calendar days or weekdays. Holidays and
+weekends do not count towards `max_hold_days`. "N days before expiry" keeps its calendar-day
+threshold, but when the threshold day is not a session the exit moves to the last session
+before it: a Monday expiry with a 1-day exit closes on Friday at 15:00 (or Thursday when
+Friday is a holiday), not at Monday's open. The backtest uses the same rules.
+
+The holiday list comes from Upstox's public `/v2/market/holidays` endpoint (no token),
+refreshed once a day and cached in `data/market_holidays.json`; the 2026 list is bundled.
+For a year with no published list, weekdays minus the fixed-date national holidays are used
+and a warning is logged, so a movable holiday could make a time exit one session late
+until the list is published. The daemon also skips decisions, exit checks and the
+pre-market message on exchange holidays.
+
+## Backtest measurement (since 2026-12-01)
+
+- Max drawdown, worst day, green days and Sharpe for the whole book and per strategy come
+  from daily mark-to-market equity: closed P&L plus every open position at its bid/ask
+  liquidation value at the day's last snapshot (exit charges estimated, no slippage).
+  `closed_max_dd_pct` / `closed_worst_day_inr` keep the old exit-date booking. Net P&L,
+  win rate and profit factor are still per closed trade.
+- `EngineConfig.live_parity` (default on) applies the live entry controls: each selected leg
+  must pass the bid/ask-spread and OI floors (volume is not checked: old bhavcopies count
+  contracts), open-position losses count in the daily-drawdown gate, and realized plus open
+  losses reduce the sizing cash. Sizing still does not compound gains.
+- `EngineConfig.entry_fill="next_open"` fixes contracts and lots at the 15:15 decision and
+  fills at the next session's open. The default (`"signal"`) still fills on the same daily
+  close the signal was computed from, which includes the last 15 minutes of the session.
+  Live sits between the two. Neither is a timestamped replay: daily data has no 15:15
+  quotes, and stops are still checked only at the open and close unless `intraday_stops` is
+  set.
+- Historical returns quoted before this change were measured without these controls.

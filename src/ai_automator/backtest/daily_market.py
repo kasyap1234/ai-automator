@@ -23,6 +23,13 @@ Approximations (documented, conservative where possible):
 * ``h1_trend`` (last hourly close vs EMA20 of hourly bars, ~3 sessions) is proxied by
   spot vs the mean of the last 3 closes and today's midpoint.
 * Stops/targets are only checked at the open and the close, never intraday.
+
+Look-ahead: the 15:15 snapshot is the full-session close and high/low, so a decision
+"at 15:15" sees the last 15 minutes and, with the default ``entry_fill="signal"``, fills on
+the very print it decided on. ``EngineConfig(entry_fill="next_open")`` fixes contracts and
+lots at the decision and fills at the next session's open instead: no fill on a print the
+signal saw, at the cost of overnight gap risk live entries do not have. The truth for live
+15:15 decisions lies between the two; neither is a timestamped replay.
 """
 
 from __future__ import annotations
@@ -263,6 +270,8 @@ class DailyMarket:
             self._slices[(str(sym_arr[a]), date_arr[a])] = (int(a), int(b))
 
         days = sorted({d for (_s, d) in self._slices})
+        # every bhavcopy day is an NSE session: the engine's exact session calendar
+        self.session_days: set[date] = set(days)
         if start:
             days = [d for d in days if d >= start]
         if end:

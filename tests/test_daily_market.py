@@ -14,7 +14,7 @@ def test_implied_vol_round_trip():
     assert implied_vol(0.0, 24000, 24100, 5 / 365, True) is None
 
 
-def _synthetic(tmp_path, n_days=30):
+def _synthetic(tmp_path, n_days=30, option_oi=100_000):
     rows = []
     d = date(2025, 1, 6)
     days = []
@@ -61,7 +61,7 @@ def _synthetic(tmp_path, n_days=30):
                         low=px,
                         close=px,
                         underlying=spot,
-                        oi=100,
+                        oi=option_oi,
                         volume=10,
                         lot_size=75,
                     )
@@ -189,3 +189,74 @@ def test_open_snapshot_prices_untraded_wing_instead_of_dropping_it(tmp_path):
     assert float(row["ltp"].iloc[0]) > 0
     legacy = DailyMarket(path, model_untraded=False).chain_at("NIFTY", o)
     assert legacy[legacy["strike"] == 23_000.0].empty
+
+
+def _run(path, **kw):
+    from ai_automator.backtest.engine import EngineConfig, run_playbook_backtest
+    from ai_automator.config import load_config
+    from ai_automator.strategies.playbook import PlaybookParams
+
+    cfg = load_config("config/settings.example.yaml")
+    ec = EngineConfig(
+        name="t",
+        risk=cfg.risk,
+        params=PlaybookParams(enabled=("SWING_CREDIT", "SWING_TREND")),
+        **kw,
+    )
+    return run_playbook_backtest(DailyMarket(path), cfg, ec)
+
+
+def test_engine_marks_open_positions_daily(tmp_path):
+    path, days = _synthetic(tmp_path, 40)
+    r = _run(path)
+    assert set(r.equity_mtm) == set(days)
+    held_days = set()
+    for t in r.trades:
+        d = t.entry_date
+        while d < t.trading_date:
+            held_days.add(d)
+            d += timedelta(days=1)
+    # flat days: equity is exactly the realized P&L; held days carry an open mark
+    for d in days:
+        if d not in held_days and d != days[-1]:
+            realized = sum(t.net_pnl_inr for t in r.trades if t.trading_date <= d)
+            assert r.equity_mtm[d] == pytest.approx(realized, abs=0.01)
+    realized_on = {
+        d: sum(t.net_pnl_inr for t in r.trades if t.trading_date <= d) for d in held_days
+    }
+    assert any(abs(r.equity_mtm[d] - realized_on[d]) > 1 for d in held_days)
+    s = r.summary()
+    assert s["risk_basis"] == "mtm" and "closed_max_dd_pct" in s
+    assert r.summary(r.trades[:1])["risk_basis"] == "exit_date"
+
+
+def test_mtm_drawdown_sees_interim_loss_exit_booking_hides():
+    from ai_automator.backtest.engine import PlaybookResult, PlaybookTrade
+
+    days = [date(2025, 1, 6), date(2025, 1, 7), date(2025, 1, 8)]
+    t = PlaybookTrade(
+        trading_date=days[2], underlying="NIFTY", strategy="X", direction="BULLISH",
+        structure="debit_spread", entry_time=None, exit_time=None, lots=1,
+        entry_credit_or_debit=1.0, gross_pnl_inr=1_000.0, charges_inr=0.0, exit_reason="T",
+        entry_date=days[0],
+    )  # fmt: skip
+    r = PlaybookResult(
+        "t", days, [t], 400_000.0, equity_mtm=dict(zip(days, [0.0, -6_000.0, 1_000.0], strict=True))
+    )
+    s = r.summary()
+    assert s["closed_max_dd_pct"] == 0.0
+    assert s["max_dd_pct"] == 1.5 and s["worst_day_inr"] == -6_000
+
+
+def test_live_parity_liquidity_and_next_open_fill(tmp_path):
+    thin, _ = _synthetic(tmp_path, 40, option_oi=100)
+    r = _run(thin)
+    assert not r.trades
+    assert any("fails liquidity" in m for _s, ms in r.gate_rejections for m in ms)
+    assert _run(thin, live_parity=False).trades
+
+    path, _ = _synthetic(tmp_path, 40)
+    r = _run(path, entry_fill="next_open")
+    assert r.trades
+    # never filled on the 15:15 print the decision saw
+    assert all((t.entry_time.hour, t.entry_time.minute) == (9, 15) for t in r.trades)

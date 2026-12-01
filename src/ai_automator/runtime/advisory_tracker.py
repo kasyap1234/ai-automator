@@ -10,7 +10,6 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 from pydantic import BaseModel
 
 from ai_automator.execution_models import DailyRiskState
@@ -19,6 +18,7 @@ from ai_automator.interfaces.telegram import (
     entry_cash_per_unit,
     legs_quantity,
 )
+from ai_automator.market_calendar import nse_calendar
 
 
 class TrackedAdvisory(BaseModel):
@@ -418,9 +418,14 @@ class AdvisoryTracker:
             if positional and adv.expiry is not None and today >= adv.expiry:
                 time_note = f"Expiry day `{adv.expiry}`"
             elif positional and now_t >= time(15, 0):
-                days_left = (adv.expiry - today).days if adv.expiry is not None else None
-                held = int(np.busday_count(adv.trading_date, today))
-                if days_left is not None and days_left <= adv.exit_days_before_expiry:
+                # NSE sessions: a weekend/holiday threshold day moves the expiry exit to the
+                # session before it, and holidays do not count towards the holding period
+                cal = nse_calendar()
+                held = cal.sessions_in(adv.trading_date, today)
+                if adv.expiry is not None and cal.expiry_exit_due(
+                    today, adv.expiry, adv.exit_days_before_expiry
+                ):
+                    days_left = (adv.expiry - today).days
                     time_note = f"{days_left} day(s) to expiry `{adv.expiry}`"
                 elif adv.max_hold_days and held >= adv.max_hold_days:
                     time_note = f"Max hold reached ({held} sessions)"

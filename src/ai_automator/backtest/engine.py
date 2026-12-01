@@ -29,6 +29,7 @@ from ai_automator.execution_models import (
     TradeLeg,
     TradePlan,
 )
+from ai_automator.market_calendar import TradingCalendar, nse_calendar
 from ai_automator.models import OptionType
 from ai_automator.risk.gate import RiskGate
 from ai_automator.strategies.features import MarketContext, build_context, infer_strike_step
@@ -223,6 +224,14 @@ class EngineConfig:
     # Stress test: fire credit-structure stops intraday like the live tracker
     # (backtest/intraday_stops.py). None = twice-daily checks only; "model" | "worst".
     intraday_stops: str | None = None
+    # "signal": fill at the decision snapshot (+latency), the historical default; on daily data
+    # that is the same bhavcopy close the signal was computed from. "next_open": contracts and
+    # lots are fixed at the decision, filled at the next session's first snapshot (no fill on
+    # a print the decision already saw; adds overnight gap risk to every entry).
+    entry_fill: str = "signal"
+    # Mirror the live gate inputs: sizing capital reduced by realized net losses and open
+    # mark-to-market losses, open losses in the daily drawdown check, selected-leg OI floor.
+    live_parity: bool = True
 
 
 @dataclass
@@ -268,6 +277,7 @@ class _Open:
     features: dict = field(default_factory=dict)
     last_q: dict[str, tuple[float, float, float]] = field(default_factory=dict)
     entry_day: date | None = None
+    last_mtm: float = 0.0  # net liquidation P&L at the last mark (carried when unquoted)
 
     @property
     def expiry(self) -> date:
@@ -462,6 +472,23 @@ def _close(mkt: PlaybookMarket, o: _Open, snap: pd.Timestamp | None, lots: int, 
     return True
 
 
+def _mark_net(mkt: PlaybookMarket, o: _Open, snap: pd.Timestamp | None) -> float:
+    """Net P&L if every open lot were closed at this snapshot's bid/ask (entry charges paid,
+    exit charges estimated, no slippage). A leg without any quote carries the last mark."""
+    total = o.gross - o.charges
+    for leg in o.pos.legs if o.lots_open > 0 else []:
+        q = _leg_quote(mkt, o, leg.symbol, snap)
+        if q is None:
+            return o.last_mtm
+        xside = OrderSide.SELL if leg.side == OrderSide.BUY else OrderSide.BUY
+        px = _fill(q, xside, 0)
+        qty = leg.lot_size * leg.ratio * o.lots_open
+        sign = 1.0 if leg.side == OrderSide.BUY else -1.0
+        total += sign * (px - leg.avg_entry_price) * qty - compute_leg_charges_inr(xside, px, qty)
+    o.last_mtm = total
+    return total
+
+
 @dataclass
 class PlaybookResult:
     name: str
@@ -472,6 +499,10 @@ class PlaybookResult:
     gate_rejections: list[tuple[str, list[str]]] = field(default_factory=list)
     idle_yield_pct: float = 0.0  # annual % on idle capital (liquid fund pledged as margin)
     cash_buffer_pct: float = 0.0  # share of capital kept as plain cash (earns nothing)
+    # Cumulative net P&L at each day's last snapshot: closed trades plus open positions
+    # marked to their bid/ask liquidation value (whole book, and per strategy)
+    equity_mtm: dict[date, float] = field(default_factory=dict)
+    equity_mtm_by_strategy: dict[str, dict[date, float]] = field(default_factory=dict)
 
     def interest_inr(self, days: list[date] | None = None) -> float:
         """Simple interest on capital parked in a liquid fund over the calendar span of
@@ -483,7 +514,28 @@ class PlaybookResult:
         parked = self.initial_capital_inr * (1.0 - self.cash_buffer_pct)
         return parked * self.idle_yield_pct / 100.0 * cal_days / 365.0
 
-    def summary(self, trades: list[PlaybookTrade] | None = None) -> dict:
+    def daily_pnl(self, strategy: str | None = None) -> dict[date, float] | None:
+        """Day-over-day change of the mark-to-market equity (None without an MTM series)."""
+        series = self.equity_mtm if strategy is None else self.equity_mtm_by_strategy.get(strategy)
+        if not series and strategy is not None and self.equity_mtm:
+            series = {d: 0.0 for d in self.equity_mtm}  # strategy never traded
+        if not series:
+            return None
+        out: dict[date, float] = {}
+        prev = level = 0.0
+        for d in sorted(set(self.days) | set(series)):
+            level = series.get(d, level)
+            out[d] = level - prev
+            prev = level
+        return out
+
+    def summary(
+        self, trades: list[PlaybookTrade] | None = None, strategy: str | None = None
+    ) -> dict:
+        """Risk figures (max DD, worst day, green days, Sharpe) come from the daily
+        mark-to-market equity for the whole book (``trades`` None) or one ``strategy``;
+        ``closed_*`` keep the exit-date booking. Other subsets only have exit-date booking
+        (``risk_basis``)."""
         tr = self.trades if trades is None else trades
         nets = [t.net_pnl_inr for t in tr]
         wins = [n for n in nets if n > 0]
@@ -491,10 +543,17 @@ class PlaybookResult:
         daily: dict[date, float] = {d: 0.0 for d in self.days}
         for t in tr:
             daily[t.trading_date] = daily.get(t.trading_date, 0.0) + t.net_pnl_inr
-        eq = np.cumsum([daily[d] for d in sorted(daily)]) if daily else np.array([0.0])
-        eq0 = np.concatenate([[0.0], eq])
-        max_dd = float(np.max(np.maximum.accumulate(eq0) - eq0))
-        vals = np.array(list(daily.values())) if daily else np.array([0.0])
+
+        def _dd(vals_by_day: dict[date, float]) -> float:
+            eq = np.cumsum([vals_by_day[d] for d in sorted(vals_by_day)])
+            eq0 = np.concatenate([[0.0], eq])
+            return float(np.max(np.maximum.accumulate(eq0) - eq0))
+
+        closed_dd = _dd(daily) if daily else 0.0
+        mtm = self.daily_pnl(strategy) if (trades is None or strategy is not None) else None
+        risk_daily = mtm if mtm is not None else daily
+        max_dd = _dd(risk_daily) if risk_daily else 0.0
+        vals = np.array(list(risk_daily.values())) if risk_daily else np.array([0.0])
         net = float(sum(nets))
         out = {
             "trades": len(tr),
@@ -514,6 +573,9 @@ class PlaybookResult:
             "sharpe": round(float(vals.mean() / vals.std() * math.sqrt(250)), 2)
             if vals.std() > 0
             else 0.0,
+            "risk_basis": "mtm" if mtm is not None else "exit_date",
+            "closed_max_dd_pct": round(100 * closed_dd / self.initial_capital_inr, 2),
+            "closed_worst_day_inr": round(min(daily.values())) if daily else 0,
         }
         if trades is None and self.idle_yield_pct > 0:
             # Whole book only. Trading figures above (incl. max DD) exclude the interest.
@@ -527,7 +589,10 @@ class PlaybookResult:
 
     def by_strategy(self) -> dict[str, dict]:
         names = sorted({t.strategy for t in self.trades})
-        return {n: self.summary([t for t in self.trades if t.strategy == n]) for n in names}
+        return {
+            n: self.summary([t for t in self.trades if t.strategy == n], strategy=n)
+            for n in names
+        }
 
 
 def _features(ctx: MarketContext, rr: float | None) -> dict:
@@ -555,7 +620,9 @@ def _exit_reason(
     now: pd.Timestamp,
     squareoff: time,
     swing_check: time,
+    cal: TradingCalendar | None = None,
 ) -> str:
+    cal = cal or nse_calendar()
     it = o.intent
     t = now.timetz().replace(tzinfo=None)
     judge_underlying = not it.stop_on_close_only or t >= swing_check
@@ -595,11 +662,11 @@ def _exit_reason(
     if it.holding == "intraday":
         return "EOD" if t >= squareoff else ""
     # positional: time exits
+    # (same NSE-session rules as the live tracker)
     if t >= time(15, 0):
-        days_left = (o.expiry - now.date()).days
-        if days_left <= it.exit_days_before_expiry:
+        if cal.expiry_exit_due(now.date(), o.expiry, it.exit_days_before_expiry):
             return "TIME_EXPIRY"
-        held = int(np.busday_count(o.entry_day, now.date())) if o.entry_day else 0
+        held = cal.sessions_in(o.entry_day, now.date()) if o.entry_day else 0
         if held >= it.max_hold_days:
             return "TIME_MAX_HOLD"
     if now.date() >= o.expiry:
@@ -614,7 +681,17 @@ def run_playbook_backtest(
     days: list[date] | None = None,
     events: list[EventWindow] | None = None,
 ) -> PlaybookResult:
+    if cfg.entry_fill not in {"signal", "next_open"}:
+        raise ValueError(f"entry_fill must be 'signal' or 'next_open', not {cfg.entry_fill!r}")
     gate = RiskGate(cfg.risk, app_cfg.collateral, app_cfg.execution)
+    base_cal = nse_calendar()
+    cal = TradingCalendar(
+        base_cal.holidays,
+        base_cal.special,
+        base_cal.known_years,
+        observed=set(getattr(mkt, "session_days", ()) or ()),
+    )
+    liq = app_cfg.liquidity
     col_total = app_cfg.upstox.paper_collateral_inr
     capital = app_cfg.upstox.paper_cash_inr + col_total * (1 - app_cfg.collateral.haircut_pct)
     sq_h, sq_m = (int(x) for x in cfg.risk.auto_squareoff_ist.split(":"))
@@ -626,6 +703,29 @@ def run_playbook_backtest(
     gate_rejections: list[tuple[str, list[str]]] = []
     latency = pd.Timedelta(minutes=cfg.fill_latency_min)
     book: dict[tuple[str, str], _Open] = {}  # (symbol, book) -> open position; positional persists
+    # next_open: sized at the decision, filled at the next session's first snapshot
+    pending: dict[tuple[str, str], _Open] = {}
+    realized = 0.0
+    realized_by: dict[str, float] = {}
+    equity: dict[date, float] = {}
+    equity_by: dict[str, dict[date, float]] = {}
+
+    def _fill_legs(o: _Open, snap: pd.Timestamp, lots: int) -> bool:
+        """(Re)price every leg of a new position at ``snap``; False if a leg has no quote."""
+        quotes = [mkt.quote.get((leg.symbol, snap.value)) for leg in o.pos.legs]
+        if any(q is None for q in quotes):
+            return False
+        legs, charges, net_entry = [], 0.0, 0.0
+        for leg, q in zip(o.pos.legs, quotes, strict=True):
+            o.last_q[leg.symbol] = q
+            px = _fill(q, leg.side, cfg.slippage_ticks)
+            qty = leg.lot_size * leg.ratio * lots
+            charges += compute_leg_charges_inr(leg.side, px, qty)
+            net_entry += px if leg.side == OrderSide.BUY else -px
+            legs.append(leg.model_copy(update={"avg_entry_price": px}))
+        o.pos = o.pos.model_copy(update={"legs": legs})
+        o.charges, o.net_entry = charges, net_entry
+        return True
 
     for day in run_days:
         state = DailyRiskState(trading_date=day)
@@ -635,9 +735,11 @@ def run_playbook_backtest(
             continue
 
         def _finish(key: tuple[str, str], o: _Open, reason: str, when: pd.Timestamp) -> None:
-            nonlocal state
+            nonlocal state, realized
             sym = key[0]
             net = o.gross - o.charges
+            realized += net
+            realized_by[o.intent.strategy] = realized_by.get(o.intent.strategy, 0.0) + net
             state = gate.record_trade_closed(
                 state, sym, net, reason.startswith("STOP"), when.to_pydatetime(), capital
             )
@@ -701,7 +803,7 @@ def run_playbook_backtest(
                     continue
                 spot = float(bars["close"].iloc[-1])
                 _leg_quote(mkt, o, o.pos.legs[0].symbol, mkt.snapshot_at_or_before(sym, now))
-                reason = _exit_reason(mkt, o, spot, now, squareoff, swing_check)
+                reason = _exit_reason(mkt, o, spot, now, squareoff, swing_check, cal)
                 d = o.intent.direction
                 if (
                     not reason
@@ -738,17 +840,31 @@ def run_playbook_backtest(
                     continue
                 _finish(key, o, reason, now)
 
+            # ---------------- next_open fills of yesterday's decisions ----------------
+            for key, o in list(pending.items()):
+                snap = mkt.snapshot_at_or_before(key[0], now)
+                if o.entry_day == day or snap is None or snap.date() != day:
+                    continue
+                del pending[key]
+                if not _fill_legs(o, snap, o.lots_open):
+                    gate_rejections.append((o.intent.strategy, ["No next-open quote on a leg"]))
+                    continue
+                o.entry_day = day
+                o.pos = o.pos.model_copy(update={"opened_at": now.to_pydatetime()})
+                book[key] = o
+
             # ---------------- decisions on cadence ----------------
             mins = now.hour * 60 + now.minute
             if mins % cfg.decision_minutes != 0:
                 continue
+            open_loss: float | None = None  # live-parity open MTM loss, computed on first use
             for sym in mkt.symbols:
                 ctx = mkt.context(sym, now)
                 if ctx is None:
                     continue
                 for intent, violations in generate_intents(ctx, memory, cfg.params, events):
                     key = (sym, intent.book)
-                    if key in book:
+                    if key in book or key in pending:
                         continue
                     if violations:
                         blocked.append(
@@ -771,7 +887,11 @@ def run_playbook_backtest(
                             )
                         )
                         continue
-                    fill_snap = mkt.snapshot_at_or_after(sym, now + latency)
+                    if cfg.entry_fill == "next_open":
+                        # contracts chosen and sized on the decision snapshot itself
+                        fill_snap = mkt.snapshot_at_or_before(sym, now)
+                    else:
+                        fill_snap = mkt.snapshot_at_or_after(sym, now + latency)
                     if fill_snap is None:
                         continue
                     chain_df = mkt.chain_at(sym, fill_snap)
@@ -783,17 +903,44 @@ def run_playbook_backtest(
                     if intent.holding == "swing":
                         plan = plan.model_copy(update={"product": "NRML"})
                     plan = plan.model_copy(update={"book": intent.book})
-                    used = sum(x.pos.margin_used_inr for x in book.values())
+                    cash = app_cfg.upstox.paper_cash_inr
+                    if cfg.live_parity:
+                        # live (RulesDecisionEngine): every selected leg must meet the spread
+                        # and OI floors. Volume is not checked: old bhavcopies count contracts,
+                        # newer ones and Upstox count units.
+                        thin = []
+                        for leg in plan.legs:
+                            row = chain_df[chain_df["contract_symbol"] == leg.symbol]
+                            mid = (leg.bid + leg.ask) / 2
+                            if (
+                                row.empty
+                                or mid <= 0
+                                or (leg.ask - leg.bid) / mid * 100 > liq.max_bid_ask_spread_pct
+                                or float(row["oi"].iloc[0]) < liq.min_atm_oi
+                            ):
+                                thin.append(f"Selected leg {leg.symbol} fails liquidity checks")
+                        if thin:
+                            gate_rejections.append((intent.strategy, thin))
+                            continue
+                        # live (orchestrator): open-position losses count in the drawdown
+                        # check, and realized + open losses reduce the sizing cash
+                        if open_loss is None:
+                            open_loss = sum(
+                                min(0.0, _mark_net(mkt, x, mkt.snapshot_at_or_before(k[0], now)))
+                                for k, x in book.items()
+                            )
+                        state.advisory_unrealized_pnl_inr = open_loss
+                        cash += min(0.0, realized) + open_loss
+                    held = [x.pos for x in book.values()] + [x.pos for x in pending.values()]
+                    used = sum(p_.margin_used_inr for p_ in held)
                     acct = AccountMarginSnapshot(
                         timestamp=now.to_pydatetime(),
-                        cash_balance_inr=app_cfg.upstox.paper_cash_inr,
+                        cash_balance_inr=cash,
                         liquidbees_value_inr=col_total * app_cfg.collateral.liquidbees_pct,
                         niftybees_value_inr=col_total * app_cfg.collateral.niftybees_pct,
                         utilized_margin_inr=used,
                     )
-                    verdict = gate.evaluate_entry(
-                        plan, acct, state, [x.pos for x in book.values()], now.to_pydatetime()
-                    )
+                    verdict = gate.evaluate_entry(plan, acct, state, held, now.to_pydatetime())
                     if not verdict.approved:
                         gate_rejections.append((intent.strategy, verdict.reasons))
                         continue
@@ -841,7 +988,7 @@ def run_playbook_backtest(
                         product=plan.product,
                         book=plan.book,
                     )
-                    book[key] = _Open(
+                    new = _Open(
                         intent=intent,
                         pos=pos,
                         stop_low=intent.stop_low,
@@ -855,6 +1002,10 @@ def run_playbook_backtest(
                         last_q=last_q,
                         entry_day=day,
                     )
+                    if cfg.entry_fill == "next_open":
+                        pending[key] = new  # priced again at the next session's first snapshot
+                    else:
+                        book[key] = new
                     memory.fired[(sym, intent.strategy)] = (
                         memory.fired.get((sym, intent.strategy), 0) + 1
                     )
@@ -866,6 +1017,22 @@ def run_playbook_backtest(
             last = mkt.snapshot_at_or_before(key[0], pd.Timestamp(closes[-1]))
             if _close(mkt, o, last, o.lots_open, cfg.slippage_ticks):
                 _finish(key, o, "EOD", pd.Timestamp(closes[-1]))
+        # a next_open decision that found no quote on the following session is dropped
+        for key, o in list(pending.items()):
+            if o.entry_day is not None and o.entry_day < day:
+                del pending[key]
+                gate_rejections.append((o.intent.strategy, ["No next-session fill"]))
+
+        # end-of-day mark-to-market: closed P&L plus open positions at bid/ask liquidation
+        open_by: dict[str, float] = {}
+        for key, o in book.items():
+            m = _mark_net(mkt, o, mkt.snapshot_at_or_before(key[0], pd.Timestamp(closes[-1])))
+            open_by[o.intent.strategy] = open_by.get(o.intent.strategy, 0.0) + m
+        equity[day] = realized + sum(open_by.values())
+        for strat in set(realized_by) | set(open_by):
+            equity_by.setdefault(strat, {})[day] = realized_by.get(strat, 0.0) + open_by.get(
+                strat, 0.0
+            )
 
     # end of backtest: mark remaining positional trades out at their last known quotes
     if run_days:
@@ -902,4 +1069,6 @@ def run_playbook_backtest(
         gate_rejections=gate_rejections,
         idle_yield_pct=app_cfg.collateral.idle_yield_pct,
         cash_buffer_pct=app_cfg.collateral.cash_buffer_pct,
+        equity_mtm=equity,
+        equity_mtm_by_strategy=equity_by,
     )

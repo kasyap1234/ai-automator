@@ -409,13 +409,14 @@ def test_tracker_positional_trend_close_only_stop_and_max_hold(tmp_path) -> None
     )
     assert [a.title.split(":")[0] for a in alerts] == ["EXIT ALERT"]
     # no partial/breakeven trail alert on positional trades; time exit after 5 sessions
-    tracker.record_advisory(adv(24, 23_000.0), entry_spot=24_200.0)
+    # entered Wed 25 Nov; Tue 1 Dec is only 4 NSE sessions later, Wed 2 Dec is 5
+    tracker.record_advisory(adv(25, 23_000.0), entry_spot=24_200.0)
     assert (
-        tracker.evaluate_live_alerts({"NIFTY": 24_700.0}, datetime(2026, 11, 27, 15, 5, tzinfo=IST))
+        tracker.evaluate_live_alerts({"NIFTY": 24_700.0}, datetime(2026, 12, 1, 15, 5, tzinfo=IST))
         == []
     )
     alerts = tracker.evaluate_live_alerts(
-        {"NIFTY": 24_400.0}, datetime(2026, 12, 1, 15, 5, tzinfo=IST)
+        {"NIFTY": 24_400.0}, datetime(2026, 12, 2, 15, 5, tzinfo=IST)
     )
     assert [a.title.split(":")[0] for a in alerts] == ["POSITIONAL TIME EXIT"]
     assert "Max hold" in alerts[0].body
@@ -538,3 +539,43 @@ def test_build_context_records_atm_iv_per_expiry() -> None:
     assert ctx.iv_for(date(2026, 11, 30)) == pytest.approx(15.0)
     assert ctx.iv_for(date(2026, 12, 29)) == pytest.approx(12.0)
     assert ctx.iv_for(date(2027, 1, 26)) is None
+
+
+def test_positional_time_exits_follow_nse_sessions(tmp_path) -> None:
+    from ai_automator.market_calendar import TradingCalendar, nse_calendar
+
+    cal = nse_calendar()
+    # Guru Nanak Jayanti (Tue 24 Nov 2026) is not a holding session; weekends are not either
+    assert cal.sessions_in(date(2026, 11, 23), date(2026, 11, 30)) == 4
+    # Sunday Budget session counts; an unpublished year still closes on Republic Day
+    assert cal.is_session(date(2026, 2, 1)) and not cal.is_session(date(2027, 1, 26))
+    # a bhavcopy day list overrides the holiday list inside its range
+    assert not TradingCalendar(observed={date(2026, 12, 1), date(2026, 12, 3)}).is_session(
+        date(2026, 12, 2)
+    )
+
+    tracker = AdvisoryTracker(tmp_path / "t.db")
+    tracker.record_advisory(
+        StrategyAdvisory(
+            timestamp=datetime(2026, 12, 21, 15, 15, tzinfo=IST),
+            regime="SWING_CREDIT",
+            underlying="NIFTY",
+            should_trade=True,
+            verdict_label="TAKE_TRADE",
+            action="CREDIT_SPREAD",
+            direction="BULLISH",
+            approved_lots=1,
+            product="NRML",
+            strategy="SWING_CREDIT",
+            expiry="2026-12-28",  # Monday; Fri 25 Dec is Christmas
+            max_hold_days=10,
+            exit_days_before_expiry=1,
+        ),
+        entry_spot=24_000.0,
+    )
+    wed = datetime(2026, 12, 23, 15, 5, tzinfo=IST)
+    assert tracker.evaluate_live_alerts({"NIFTY": 24_000.0}, wed) == []
+    # "the session before expiry" is Thursday 24 Dec, not Monday's open
+    thu = datetime(2026, 12, 24, 15, 5, tzinfo=IST)
+    alerts = tracker.evaluate_live_alerts({"NIFTY": 24_000.0}, thu)
+    assert [a.title.split(":")[0] for a in alerts] == ["POSITIONAL TIME EXIT"]
