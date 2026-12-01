@@ -344,7 +344,12 @@ def test_swing_trend_uses_later_expiry_and_ensemble_books() -> None:
 
     ctx = _ctx(minutes_since_open=335, d_high20=24_050.0, d_low20=23_500.0, d_atr=200.0, dte=4)
     ((intent, _),) = generate_intents(ctx, DayMemory(), ONLY("SWING_TREND"))
-    assert intent.min_expiry_dte == 10 and intent.target == pytest.approx(24_200.0 + 3 * 200.0)
+    # default lets the breakout run: no fixed target, up to 10 sessions
+    assert intent.min_expiry_dte == 10 and intent.target is None and intent.max_hold_days == 10
+    ((capped, _),) = generate_intents(
+        ctx, DayMemory(), replace(ONLY("SWING_TREND"), st_target_r=3.0)
+    )
+    assert capped.target == pytest.approx(24_200.0 + 3 * 200.0)
     chain = pd.concat([_chain(expiry="2026-11-30"), _chain(expiry="2026-12-08")])
     plan = build_plan_from_intent(intent, chain, pd.Timestamp(NOW))
     assert plan is not None and {leg.expiry for leg in plan.legs} == {date(2026, 12, 8)}

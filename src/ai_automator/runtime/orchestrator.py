@@ -499,8 +499,9 @@ class TradingEngineOrchestrator:
                 f"{when} (max hold {intent.max_hold_days} sessions)."
             )
         if intent.holding == "swing":
+            target_txt = "target on spot" if intent.target is not None else "no fixed target"
             return (
-                "Stop judged on the 15:15 close; target on spot; max hold "
+                f"Stop judged on the 15:15 close; {target_txt}; max hold "
                 f"{intent.max_hold_days} sessions; flatten the session before expiry."
             )
         if intent.strategy == "RANGE_FADE":

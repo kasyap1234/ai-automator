@@ -173,9 +173,14 @@ class PlaybookParams:
     st_entry_min: int = 330
     st_min_dte: int = 3
     st_stop_datr: float = 1.0
-    st_target_r: float | None = 3.0  # None: no fixed target (exit by stop / trail / time)
+    # Let breakouts run (since 2026-12-01): no fixed target (was 3R) and up to 10 sessions
+    # (was 5); exits are the close-judged stop, max hold, or the session before expiry.
+    # 2010-19 7.6 -> 10.1%/yr (DD 11.1 -> 11.9%, losing years 2 -> 1); confirmation 2020-Jul24
+    # 33.9 -> 41.5%/yr (DD 10.9 both), Jul24-Nov26 27.0 -> 29.1%/yr (DD 13.3 -> 8.8%); also
+    # better with intraday credit stops. docs/strategy-review-aggressive-2026-12-01.md
+    st_target_r: float | None = None  # None: no fixed target (exit by stop / trail / time)
     st_width_steps: int = 8
-    st_max_hold_days: int = 5
+    st_max_hold_days: int = 10
     st_min_iv: float | None = None  # positional breakouts worked across IV regimes
     st_stop_close_only: bool = True
     # trend-quality filters: flat months were where SWING_TREND lost (2.4y walk-forward)
