@@ -105,6 +105,7 @@ class TradingEngineOrchestrator:
         self._account_snapshot = account_snapshot
         self.context_fetcher = context_fetcher
         self.advisory_tracker = advisory_tracker or AdvisoryTracker(config.storage.sqlite_path)
+        self._blind_spot_warned: set[tuple[date, str]] = set()
         self.rules_engine: RulesDecisionEngine | None = None
         if config.runtime.decision_engine == "rules":
             params = PlaybookParams()
@@ -341,7 +342,10 @@ class TradingEngineOrchestrator:
         Overnight loss is not reset at midnight; this is a loss guard, not daily-return data.
         """
         tracked = self.advisory_tracker.get_open_tracked()
-        if any(a.status != "OPEN" for a in tracked):
+        # An entry whose delivery is unknown blocks entries until it is resolved to OPEN
+        # (check_advisory_alerts, within a minute). EXIT_REQUESTED positions do not block:
+        # their margin and loss stay reserved until /closed, as for any open position.
+        if any(a.status == "ENTRY_UNCONFIRMED" for a in tracked):
             return False
         symbols = sorted({leg["symbol"] for a in tracked for leg in a.legs})
         quotes = {}
@@ -364,6 +368,8 @@ class TradingEngineOrchestrator:
         if self.rules_engine is not None:
             # roll the day first so stops recorded now survive the next decision cycle
             self._rehydrate_rules_memory(now_ist)
+        # entries whose Telegram send failed or was cut off may still have been delivered
+        self.advisory_tracker.resolve_unconfirmed_entries(now_ist)
         open_tracked = self.advisory_tracker.get_open_tracked(trading_date=now_ist.date())
         meta = {a.advisory_id: (a.strategy, a.direction) for a in open_tracked}
         spot_by_sym: dict[str, float] = {}
@@ -378,6 +384,7 @@ class TradingEngineOrchestrator:
             df = _closed_only(df, "5m", now_ist) if not df.empty else df
             if not df.empty and df.index[-1].date() == now_ist.date():
                 spot_by_sym[sym] = float(df["close"].iloc[-1])
+        await self._fill_missing_spots(now_ist, open_tracked, spot_by_sym)
         leg_quotes: dict[str, Any] = {}
         symbols = sorted(
             {
@@ -410,6 +417,47 @@ class TradingEngineOrchestrator:
             if await self._deliver_alert(alert):
                 self.advisory_tracker.mark_alert_delivered(alert.alert_id)
         return alerts
+
+    async def _fill_missing_spots(
+        self, now_ist: datetime, open_tracked: list, spot_by_sym: dict[str, float]
+    ) -> None:
+        """Without today's 5m bars (Upstox intraday endpoint down) spot stops would switch
+        off silently. During the session fall back to the index LTP quote, and tell the
+        trader once a day per index when even that fails."""
+        if not (time(9, 15) <= now_ist.time() <= time(15, 30)):
+            return
+        need = {
+            a.underlying
+            for a in open_tracked
+            if a.status == "OPEN" and (a.invalidation_low or a.invalidation_high)
+        } - set(spot_by_sym)
+        get_tick = getattr(self.provider, "get_quote_tick", None)
+        for sym in sorted(need):
+            ltp = 0.0
+            if get_tick is not None:
+                try:
+                    ltp = float((await get_tick(sym)).ltp or 0.0)
+                except Exception as exc:
+                    logger.warning("Spot quote for %s unavailable: %s", sym, exc)
+            if ltp > 0 and math.isfinite(ltp):
+                logger.warning("No closed 5m bar today for %s; judging stops on LTP", sym)
+                spot_by_sym[sym] = ltp
+                continue
+            key = (now_ist.date(), sym)
+            if key in self._blind_spot_warned:
+                continue
+            self._blind_spot_warned.add(key)
+            try:
+                await self.notifier.send_alert(
+                    f"EXIT MONITORING BLIND: {sym}",
+                    f"No {sym} spot from Upstox (5m bars and quote both failed). Spot "
+                    f"stops for open {sym} positions are NOT being checked; watch them "
+                    f"manually until data returns.",
+                    urgent=True,
+                )
+            except Exception as exc:
+                self._blind_spot_warned.discard(key)
+                logger.error("Blind-spot warning for %s not delivered: %s", sym, exc)
 
     def _tracked_as_positions(self, now_ist: datetime) -> list[ActivePosition]:
         """Open tracked advisories as pseudo-positions so caps/locks work in advisory mode."""

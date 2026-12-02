@@ -69,7 +69,11 @@ class TrackedAdvisory(BaseModel):
 
 def _leg_close_value(legs: list[dict[str, Any]], quotes: dict[str, Any]) -> float | None:
     """Per-unit value received (+) / paid (-) to close every leg now: longs sold at the bid,
-    shorts bought back at the ask (the backtest's ``_mark_cost_to_close``)."""
+    shorts bought back at the ask (the backtest's ``_mark_cost_to_close``).
+
+    A long wing with no bid is worth 0 to close (nobody will buy it): that is conservative
+    for the take-profit and the loss guard, and keeps a far wing that nobody quotes from
+    switching premium exits off. A short leg still needs a real ask."""
     total = 0.0
     for leg in legs:
         q = quotes.get(leg["symbol"])
@@ -77,17 +81,17 @@ def _leg_close_value(legs: list[dict[str, Any]], quotes: dict[str, Any]) -> floa
             return None
         bid = float(getattr(q, "bid", 0.0) or 0.0)
         ask = float(getattr(q, "ask", 0.0) or 0.0)
-        if not (math.isfinite(bid) and math.isfinite(ask) and 0 < bid <= ask):
+        if not (math.isfinite(bid) and math.isfinite(ask)):
             return None
         ratio = int(leg.get("ratio", 1) or 1)
         if leg["side"] == "BUY":
-            px = bid
-            total += px * ratio
+            if bid < 0 or (bid > 0 and ask > 0 and bid > ask):
+                return None
+            total += max(0.0, bid) * ratio
         else:
-            px = ask
-            total -= px * ratio
-        if px <= 0:
-            return None
+            if ask <= 0 or (bid > 0 and bid > ask):
+                return None
+            total -= ask * ratio
     return total
 
 
@@ -261,6 +265,51 @@ class AdvisoryTracker:
                 "WHERE advisory_id = ? AND status = 'ENTRY_UNCONFIRMED'",
                 (advisory_id,),
             )
+
+    def resolve_unconfirmed_entries(
+        self, now: datetime, min_age_seconds: float = 60.0
+    ) -> list[AdvisoryAlert]:
+        """Entries whose Telegram send failed or was interrupted may still have reached the
+        trader (a timeout can hide a delivered message). Track them as OPEN so their exits
+        are monitored, and queue a durable notice listing the legs; the trader confirms
+        ``/closed ID 0`` if they never placed it. Risk stays reserved either way."""
+        out: list[AdvisoryAlert] = []
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                "SELECT * FROM tracked_advisories WHERE status = 'ENTRY_UNCONFIRMED' "
+                "ORDER BY advisory_id"
+            ).fetchall()
+            for r in rows:
+                adv = self._row_to_model(r)
+                created = adv.created_at
+                if created.tzinfo is None and now.tzinfo is not None:
+                    created = created.replace(tzinfo=now.tzinfo)
+                if (now - created).total_seconds() < min_age_seconds:
+                    continue
+                legs = "; ".join(
+                    f"{leg.get('side', '')} {leg.get('symbol', '')}" for leg in adv.legs
+                )
+                alert = AdvisoryAlert(
+                    advisory_id=adv.advisory_id,
+                    underlying=adv.underlying,
+                    title=f"ENTRY DELIVERY UNCERTAIN: {adv.underlying} #{adv.advisory_id}",
+                    body=(
+                        f"The {adv.strategy or adv.action} entry alert for {adv.underlying} "
+                        f"({adv.approved_lots} lot(s): {legs or adv.action}) may not have "
+                        f"reached you. Exits for it are now tracked. If you did NOT place "
+                        f"it, send `/closed {adv.advisory_id} 0` to release its risk."
+                    ),
+                    urgent=True,
+                )
+                conn.execute(
+                    "UPDATE tracked_advisories SET status = 'OPEN', user_took = 1 "
+                    "WHERE advisory_id = ? AND status = 'ENTRY_UNCONFIRMED'",
+                    (adv.advisory_id,),
+                )
+                self._queue_alert(conn, alert)
+                out.append(alert)
+        return out
 
     def mark_user_took(self, symbol: str | None = None) -> str:
         """Handle Telegram /took [SYMBOL] command to confirm active alert tracking."""

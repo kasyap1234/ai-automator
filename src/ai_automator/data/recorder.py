@@ -24,9 +24,15 @@ from ai_automator.models import (
 class SessionRecorder:
     """Persists real live or imported F&O market data into structured Parquet files."""
 
-    def __init__(self, session_dir: Path | str) -> None:
+    def __init__(self, session_dir: Path | str, chain_parts: bool = False) -> None:
         self.session_dir = Path(session_dir)
         self.session_dir.mkdir(parents=True, exist_ok=True)
+        # chain_parts: each flush writes only its new option-chain rows to a small part file
+        # instead of re-reading and rewriting the whole day's file (that grew the live
+        # daemon by ~250 MB over a session on a 1 GB VM). consolidate_chain_parts() merges
+        # them into option_chains.parquet once the session is over.
+        self.chain_parts = chain_parts
+        self._part_seq = 0
         self._candles_frames: list[pd.DataFrame] = []
         self._chain_rows: list[dict] = []
         self._breadth_rows: list[dict] = []
@@ -43,6 +49,10 @@ class SessionRecorder:
     @property
     def option_chains_path(self) -> Path:
         return self.session_dir / "option_chains.parquet"
+
+    @property
+    def chain_parts_dir(self) -> Path:
+        return self.session_dir / "option_chains.parts"
 
     @property
     def breadth_path(self) -> Path:
@@ -150,7 +160,20 @@ class SessionRecorder:
             pq.write_table(pa.Table.from_pandas(new_df, preserve_index=False), self.candles_path)
             self._candles_frames.clear()
 
-        if self._chain_rows:
+        if self._chain_rows and self.chain_parts:
+            self.chain_parts_dir.mkdir(parents=True, exist_ok=True)
+            while True:
+                self._part_seq += 1
+                part = self.chain_parts_dir / f"part-{self._part_seq:05d}.parquet"
+                if not part.exists():
+                    break
+            tmp = part.with_suffix(".tmp")
+            pq.write_table(
+                pa.Table.from_pandas(pd.DataFrame(self._chain_rows), preserve_index=False), tmp
+            )
+            tmp.replace(part)
+            self._chain_rows.clear()
+        elif self._chain_rows:
             new_chains = pd.DataFrame(self._chain_rows)
             if self.option_chains_path.exists():
                 old_chains = pd.read_parquet(self.option_chains_path)
@@ -178,6 +201,36 @@ class SessionRecorder:
                 self.breadth_path,
             )
             self._breadth_rows.clear()
+
+    def consolidate_chain_parts(self) -> int:
+        """Merge option_chains.parts/*.parquet (and any existing option_chains.parquet) into
+        option_chains.parquet, then remove the parts. Returns the rows written (0 if none)."""
+        parts = sorted(self.chain_parts_dir.glob("part-*.parquet"))
+        if not parts:
+            return 0
+        frames = [pd.read_parquet(p) for p in parts]
+        if self.option_chains_path.exists():
+            frames.insert(0, pd.read_parquet(self.option_chains_path))
+        frames = [f for f in frames if not f.empty]
+        if not frames:
+            return 0
+        chains = pd.concat(frames, ignore_index=True)
+        chains = chains.drop_duplicates(
+            subset=["underlying", "timestamp", "expiry", "strike", "option_type"], keep="last"
+        ).sort_values(["underlying", "timestamp", "expiry", "strike", "option_type"])
+        tmp = self.option_chains_path.with_suffix(".tmp")
+        pq.write_table(pa.Table.from_pandas(chains, preserve_index=False), tmp)
+        tmp.replace(self.option_chains_path)
+        for p in parts:
+            p.unlink(missing_ok=True)
+        for leftover in self.chain_parts_dir.glob("*.tmp"):
+            leftover.unlink(missing_ok=True)
+        try:
+            self.chain_parts_dir.rmdir()
+        except OSError:
+            pass
+        self._part_seq = 0
+        return len(chains)
 
     def import_candles_csv(
         self,

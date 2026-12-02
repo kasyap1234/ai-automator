@@ -5,7 +5,7 @@ from __future__ import annotations
 import gzip
 import json
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -132,15 +132,24 @@ def test_tracker_premium_target_and_stop(tmp_path) -> None:
     assert alert.title == "EXIT ALERT: NIFTY PREMIUM STOP" and alert.urgent
 
 
-@pytest.mark.parametrize("bid,ask", [(0, 0), (0, 10), (11, 10), (float("nan"), 10)])
-def test_missing_or_invalid_depth_does_not_create_premium_profit(tmp_path, bid, ask):
+@pytest.mark.parametrize(
+    "leg,bid,ask",
+    [
+        ("NIFTY_23300_PE", 11, 10),  # crossed long-wing quote
+        ("NIFTY_23300_PE", float("nan"), 10),
+        ("NIFTY_23500_PE", 0, 0),  # short leg with no ask: cost to close unknown
+        ("NIFTY_23500_PE", 10, 0),
+    ],
+)
+def test_missing_or_invalid_depth_does_not_create_premium_profit(tmp_path, leg, bid, ask):
     tracker = AdvisoryTracker(tmp_path / "t.db")
     ident = tracker.record_advisory(_credit_advisory(), 24_000)
     t = datetime(2026, 11, 27, 11, 0, tzinfo=IST)
     quotes = {
-        "NIFTY_23300_PE": SimpleNamespace(bid=bid, ask=ask, ltp=5),
+        "NIFTY_23300_PE": SimpleNamespace(bid=0.5, ask=1, ltp=1),
         "NIFTY_23500_PE": SimpleNamespace(bid=10, ask=11, ltp=10),
     }
+    quotes[leg] = SimpleNamespace(bid=bid, ask=ask, ltp=5)
     assert tracker.evaluate_live_alerts({}, t, leg_quotes=quotes) == []
     adv = tracker.get_advisory(ident)
     assert adv.status == "OPEN" and adv.est_pnl_inr is None
@@ -150,6 +159,22 @@ def test_missing_or_invalid_depth_does_not_create_premium_profit(tmp_path, bid, 
     assert alert.advisory_id == expiry_ident and alert.title.startswith("POSITIONAL TIME EXIT")
     adv = tracker.get_advisory(expiry_ident)
     assert adv.status == "EXIT_REQUESTED" and adv.exit_spot is None and adv.outcome == ""
+
+
+@pytest.mark.parametrize("ask", [0, 10])
+def test_long_wing_without_bid_is_worth_zero_not_a_blocker(tmp_path, ask):
+    """A far wing nobody bids is worth 0 to close; it must not switch the take-profit off."""
+    tracker = AdvisoryTracker(tmp_path / "t.db")
+    ident = tracker.record_advisory(_credit_advisory(), 24_000)
+    t = datetime(2026, 11, 27, 11, 0, tzinfo=IST)
+    quotes = {
+        "NIFTY_23300_PE": SimpleNamespace(bid=0, ask=ask, ltp=5),
+        "NIFTY_23500_PE": SimpleNamespace(bid=10, ask=11, ltp=10),
+    }
+    # credit 40, cost to close 11 (wing at 0): 29 >= 50% of credit
+    (alert,) = tracker.evaluate_live_alerts({}, t, leg_quotes=quotes)
+    assert alert.title.startswith("PREMIUM TARGET")
+    assert tracker.get_advisory(ident).status == "EXIT_REQUESTED"
 
 
 def test_overdue_intraday_exposure_is_never_silently_closed(tmp_path):
@@ -225,8 +250,11 @@ def test_watchdog_quiet_outside_market_hours() -> None:
 
 @pytest.mark.asyncio
 async def test_upstox_batch_quotes_and_per_expiry_lots(tmp_path: Path) -> None:
-    near = int(datetime(2026, 12, 1, 15, 30, tzinfo=IST).timestamp() * 1000)
-    far = int(datetime(2027, 1, 26, 15, 30, tzinfo=IST).timestamp() * 1000)
+    # relative to today: the default lot is the nearest *unexpired* expiry's
+    base = datetime.now(tz=IST).replace(hour=15, minute=30, second=0, microsecond=0)
+    near_dt, far_dt = base + timedelta(days=5), base + timedelta(days=60)
+    near = int(near_dt.timestamp() * 1000)
+    far = int(far_dt.timestamp() * 1000)
     rows = [
         {
             "segment": "NSE_FO",
@@ -287,7 +315,7 @@ async def test_upstox_batch_quotes_and_per_expiry_lots(tmp_path: Path) -> None:
     missing = quotes["NIFTY 24000 PE 26 JAN 27"]
     assert missing.bid == missing.ask == 0.0  # LTP is not an executable market
     assert missing.ltp == 50.0
-    assert prov._lot_by_expiry[("NIFTY", date(2027, 1, 26))] == 65
+    assert prov._lot_by_expiry[("NIFTY", far_dt.date())] == 65
     assert prov._lot_sizes["NIFTY"] == 75  # nearest expiry's lot is the default
     await client.aclose()
 

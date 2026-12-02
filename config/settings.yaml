@@ -128,15 +128,17 @@ storage:
 runtime:
   # "rules" = deterministic backtested playbook (no LLM calls). "ai" = LLM debate graph (off).
   decision_engine: "rules"
-  rules_symbols: ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"]  # stocks lost on positional trend (2.4y NSE test)
-  # Positional strategies only (validated 2010-2026). The intraday ones (TREND_ORB,
-  # TREND_PULLBACK, RANGE_FADE) lost in 2 of 3 periods of the Jul-Nov 2026 intraday test;
-  # add them back here only after re-testing on the sessions recorded below.
-  # MONTHLY_PUT (uptrend monthly bull put spread) added 2026-11-30: 2010-19 +89k, 2020-26
-  # +98k, no losing year since 2014; only with the crash cap above (docs/strategy-review-*).
-  rules_strategies: ["SWING_CREDIT", "SWING_TREND", "MONTHLY_CONDOR", "PANIC_PUT", "MONTHLY_PUT"]
+  # 2026-12-02 review (docs/strategy-review-2026-12-02.md): FINNIFTY/MIDCPNIFTY monthly legs
+  # almost never pass the live spread/OI checks (the backtest could not see that), and with
+  # them dropped the current-rules return is about the same at lower drawdown.
+  rules_symbols: ["NIFTY", "BANKNIFTY"]
+  # Positional strategies only. 2026-12-02 five-reviewer audit with live parity and fixed
+  # pricing: only SWING_CREDIT shows an edge. MONTHLY_CONDOR and MONTHLY_PUT had none,
+  # PANIC_PUT's edge came mostly from 09:15 open-print take-profits, SWING_TREND's profit
+  # came from a handful of trades. Re-add any of them only with forward evidence.
+  rules_strategies: ["SWING_CREDIT"]
   # Save candles + option chains for rules_symbols every 5 min during market hours into
-  # <recordings_dir>/live/<date>/ so intraday ideas can be re-tested on all four indices.
+  # <recordings_dir>/live/<date>/ for later re-tests.
   record_sessions: true
   enable_final_synthesis: true
   bypass_screener: true

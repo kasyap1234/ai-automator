@@ -197,12 +197,28 @@ class LiveSessionRecorderLoop:
             day = ts.date()
             if self._dated_recorder is None or self._active_date != day:
                 self._active_date = day
+                # part files are merged at the first idle tick after 15:35, never in-session
                 self._dated_recorder = SessionRecorder(
-                    self.recordings_root / day.strftime("%Y-%m-%d")
+                    self.recordings_root / day.strftime("%Y-%m-%d"), chain_parts=True
                 )
             return self._dated_recorder
         assert self.recorder is not None
         return self.recorder
+
+    def consolidate_recordings(self) -> int:
+        """Merge per-flush option-chain part files into each day's option_chains.parquet
+        (run outside market hours: it loads a whole day of chains at once)."""
+        if self.recordings_root is None or not self.recordings_root.exists():
+            return 0
+        merged = 0
+        for parts in sorted(self.recordings_root.glob("*/option_chains.parts")):
+            try:
+                rows = SessionRecorder(parts.parent).consolidate_chain_parts()
+                merged += 1
+                logger.info("Consolidated %s option-chain rows in %s", rows, parts.parent)
+            except Exception as exc:
+                logger.warning("Could not consolidate %s: %s", parts, exc)
+        return merged
 
     async def record_once(self, now_ist: datetime | None = None) -> dict[str, int]:
         ts = now_ist or datetime.now(tz=IST)
@@ -282,6 +298,7 @@ class LiveSessionRecorderLoop:
                         "Outside NSE recording window (Mon-Fri 09:10-15:35 IST); idling."
                     )
                     logged_outside_window = True
+                    self.consolidate_recordings()
                 try:
                     await asyncio.wait_for(stop.wait(), timeout=60.0)
                 except TimeoutError:

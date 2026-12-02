@@ -162,6 +162,12 @@ class MarketContext:
         return self.sess_high - self.sess_low
 
 
+def _valid_iv(iv: pd.Series) -> pd.Series:
+    """Positive, finite IVs only (a feed's 0.0 means "no IV", not zero volatility)."""
+    v = pd.to_numeric(iv, errors="coerce")
+    return v[np.isfinite(v) & (v > 0)]
+
+
 def infer_strike_step(strikes: pd.Series | list[float]) -> float:
     vals = np.sort(np.unique(np.asarray(strikes, dtype=float)))
     if len(vals) < 2:
@@ -247,8 +253,11 @@ def build_context(
             step = infer_strike_step(sub["strike"])
             atm_k = sub.iloc[(sub["strike"] - spot).abs().argsort()[:1]]["strike"].iloc[0]
             atm_rows = sub[sub["strike"] == atm_k]
-            if "iv" in atm_rows and atm_rows["iv"].notna().any():
-                atm_iv = float(atm_rows["iv"].mean())
+            # Upstox sends 0.0 (not null) for an option it has no IV for: averaging that in
+            # halved ATM IV and pulled credit strikes half an expected move closer
+            atm_ivs = _valid_iv(atm_rows["iv"]) if "iv" in atm_rows else None
+            if atm_ivs is not None and not atm_ivs.empty:
+                atm_iv = float(atm_ivs.mean())
             if "oi" in sub:
                 ce = sub[(sub["option_type"] == "CE") & (sub["strike"] > spot)]
                 pe = sub[(sub["option_type"] == "PE") & (sub["strike"] < spot)]
@@ -260,8 +269,8 @@ def build_context(
             for e in exps:
                 es = chain[chain["expiry"] == e]
                 k = es.iloc[(es["strike"] - spot).abs().argsort()[:1]]["strike"].iloc[0]
-                iv = es.loc[es["strike"] == k, "iv"]
-                if iv.notna().any():
+                iv = _valid_iv(es.loc[es["strike"] == k, "iv"])
+                if not iv.empty:
                     expiry_ivs.append((date.fromisoformat(str(e)[:10]), float(iv.mean())))
 
     d_atr = _atr(prior_d.tail(40), 14) if len(prior_d) >= 5 else 0.0
