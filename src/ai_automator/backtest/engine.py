@@ -232,6 +232,13 @@ class EngineConfig:
     # Mirror the live gate inputs: sizing capital reduced by realized net losses and open
     # mark-to-market losses, open losses in the daily drawdown check, selected-leg OI floor.
     live_parity: bool = True
+    # Premium take-profit at the 09:15 snapshot. On daily data that snapshot is each option's
+    # bhavcopy OPEN, a single (often late, odd-lot) first trade: targets fired when that print
+    # happened to be cheap and filled at it, an optimistic selection bias (2026-12-02 review:
+    # -3 to -7 %/yr when removed). Off: premium targets are judged at the 15:15 close only;
+    # stops, time exits and the expiry-day flatten at the open are unchanged. Live still takes
+    # profit intraday on real bid/ask.
+    open_premium_targets: bool = False
 
 
 @dataclass
@@ -318,6 +325,32 @@ def _opt_delta(row: pd.Series) -> float | None:
     return out if out is not None and math.isfinite(out) else None
 
 
+# A two-leg vertical can't be worth more than its width or (nearly) nothing: quotes implying
+# that are bad prints (2026-12-02 review: a FINNIFTY condor sold for 192 on a 200-wide wing,
+# a FINNIFTY put spread bought for 0.60 on a 100-wide spread and booked as a 23R winner).
+MAX_CREDIT_OF_WIDTH = 0.95
+MIN_DEBIT_OF_WIDTH = 0.05
+
+
+def _quotes_sane(legs: list[TradeLeg], credit: bool) -> bool:
+    """False when a vertical's mid prices imply a credit >= 95% of the widest wing (or no
+    credit at all) on a credit structure, or a debit <= 5% of the width on a debit spread."""
+    widths = []
+    for ot in {lg.option_type for lg in legs}:
+        ks = [lg.strike for lg in legs if lg.option_type == ot]
+        if len(ks) == 2:
+            widths.append(abs(ks[0] - ks[1]))
+    if not widths or max(widths) <= 0:
+        return True
+    width = max(widths)
+    net = sum(
+        lg.reference_price if lg.side == OrderSide.SELL else -lg.reference_price for lg in legs
+    )
+    if credit:
+        return 0 < net < MAX_CREDIT_OF_WIDTH * width
+    return -net > MIN_DEBIT_OF_WIDTH * width
+
+
 def build_plan_from_intent(
     intent: TradeIntent, chain: pd.DataFrame, fill_time: pd.Timestamp
 ) -> TradePlan | None:
@@ -396,6 +429,8 @@ def build_plan_from_intent(
             return None
         action = TradeAction.IRON_CONDOR if len(legs) == 4 else TradeAction.CREDIT_SPREAD
     else:
+        return None
+    if not _quotes_sane(legs, credit=intent.structure != "debit_spread"):
         return None
 
     is_index = intent.underlying in INDEX_SYMBOLS
@@ -643,6 +678,7 @@ def _exit_reason(
     squareoff: time,
     swing_check: time,
     cal: TradingCalendar | None = None,
+    open_premium_targets: bool = True,
 ) -> str:
     cal = cal or nse_calendar()
     it = o.intent
@@ -677,7 +713,10 @@ def _exit_reason(
         if val is not None:
             credit = -o.net_entry
             pnl_unit = val + credit
-            if pnl_unit >= it.premium_target_pct * credit:
+            at_open = (now.hour, now.minute) == (9, 15)
+            if pnl_unit >= it.premium_target_pct * credit and (
+                open_premium_targets or not at_open
+            ):
                 return "TARGET"
             if it.premium_stop_mult is not None and -pnl_unit >= it.premium_stop_mult * credit:
                 return "STOP"
@@ -720,6 +759,10 @@ def run_playbook_backtest(
     squareoff = time(sq_h, sq_m)
     swing_check = time(15, 15)
     run_days = days or mkt.trading_days
+    # decide symbols in the live daemon's order (config rules_symbols), not alphabetically:
+    # shared limits (concurrency, margin, crash cap) admit whichever comes first
+    rank = {s_: i for i, s_ in enumerate(app_cfg.runtime.rules_symbols)}
+    symbol_order = sorted(mkt.symbols, key=lambda s_: (rank.get(s_, len(rank)), s_))
     trades: list[PlaybookTrade] = []
     blocked: list[PlaybookTrade] = []
     gate_rejections: list[tuple[str, list[str]]] = []
@@ -825,7 +868,9 @@ def run_playbook_backtest(
                     continue
                 spot = float(bars["close"].iloc[-1])
                 _leg_quote(mkt, o, o.pos.legs[0].symbol, mkt.snapshot_at_or_before(sym, now))
-                reason = _exit_reason(mkt, o, spot, now, squareoff, swing_check, cal)
+                reason = _exit_reason(
+                    mkt, o, spot, now, squareoff, swing_check, cal, cfg.open_premium_targets
+                )
                 d = o.intent.direction
                 if (
                     not reason
@@ -880,7 +925,7 @@ def run_playbook_backtest(
             if mins % cfg.decision_minutes != 0:
                 continue
             open_loss: float | None = None  # live-parity open MTM loss, computed on first use
-            for sym in mkt.symbols:
+            for sym in symbol_order:
                 ctx = mkt.context(sym, now)
                 if ctx is None:
                     continue

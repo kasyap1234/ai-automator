@@ -179,6 +179,62 @@ def model_untraded_prices(
     return out
 
 
+# A traded print is "bad" when its IV sits this far from the median IV of the nearest traded
+# strikes of the same expiry and type (relative + absolute, decimal vol), or breaks no-arb.
+BAD_PRINT_REL = 0.35
+BAD_PRINT_ABS = 0.02
+
+
+def bad_print_mask(
+    g: pd.DataFrame, d: date, spot_close: float, spot_open: float
+) -> np.ndarray:
+    """Flag traded contracts whose close or open print is off the local volatility smile.
+
+    Bhavcopy closes/opens can be a single odd-lot trade (e.g. a FINNIFTY 25200 PE close of 199
+    on a 200-wide spread, or an open print below the next-lower strike's). Selling or
+    marking at such a print books profit no order could have earned. A traded print is bad if
+    its IV is more than ``BAD_PRINT_REL`` x median + ``BAD_PRINT_ABS`` away from the rolling
+    median IV of the 5 nearest traded strikes (same expiry and type), or if it has time
+    value but no IV exists (outside no-arbitrage bounds) within 25% of spot.
+    """
+    n = len(g)
+    bad = np.zeros(n, dtype=bool)
+    if n == 0:
+        return bad
+    traded = g["volume"].to_numpy() > 0
+    k = g["strike"].to_numpy(dtype=float)
+    call = (g["option_type"] == "CE").to_numpy()
+    days = np.array([(e - d).days for e in g["expiry"]], dtype=float)
+    groups = pd.Series(
+        [f"{e}|{ot}" for e, ot in zip(g["expiry"], g["option_type"], strict=True)]
+    ).to_numpy()
+    for col, spot, tt in (("close", spot_close, 0.01), ("open", spot_open, 0.25)):
+        if spot <= 0 or col not in g:
+            continue
+        px = g[col].to_numpy(dtype=float)
+        t = (np.maximum(days, 0.0) + tt) / 365.0
+        iv = np.full(n, np.nan)
+        # OTM and near-ATM only: deep ITM prices are mostly intrinsic and their IV is noise
+        # (the strategies never trade them)
+        near_otm = np.where(call, k >= 0.98 * spot, k <= 1.02 * spot)
+        m = traded & (px > 0) & (days > 0) & near_otm
+        if not m.any():
+            continue
+        iv[m] = implied_vol_v(px[m], spot, k[m], t[m], call[m])
+        intrinsic = np.where(call, np.maximum(0.0, spot - k), np.maximum(0.0, k - spot))
+        bad |= m & np.isnan(iv) & (px > intrinsic + 0.5) & (np.abs(k / spot - 1) < 0.25)
+        for key in np.unique(groups[m]):
+            idx = np.flatnonzero((groups == key) & ~np.isnan(iv))
+            if len(idx) < 3:
+                continue
+            order = idx[np.argsort(k[idx])]
+            vals = pd.Series(iv[order])
+            med = vals.rolling(5, center=True, min_periods=3).median().to_numpy()
+            dev = np.abs(vals.to_numpy() - med)
+            bad[order] |= dev > (BAD_PRINT_REL * med + BAD_PRINT_ABS)
+    return bad
+
+
 def _ts(d: date, hm: tuple[int, int]) -> pd.Timestamp:
     return pd.Timestamp(datetime(d.year, d.month, d.day, hm[0], hm[1])).tz_localize(IST)
 
@@ -225,11 +281,17 @@ class DailyMarket:
         index_half_spread_pct: float = 0.004,
         stock_half_spread_pct: float = 0.015,
         model_untraded: bool = True,
+        filter_bad_prints: bool = True,
     ) -> None:
         df = pd.read_parquet(dataset)
         if symbols:
             df = df[df["symbol"].isin(symbols)]
         self.model_untraded = model_untraded
+        # off-smile / no-arb traded prints are treated as untraded (model-priced, never picked)
+        self.filter_bad_prints = filter_bad_prints
+        self._bad_masks: dict[tuple[str, date], np.ndarray | None] = {}
+        self._clean_recent: dict[tuple[str, date], pd.DataFrame] = {}
+        self.n_bad_prints = 0
         self.index_hs = index_half_spread_pct
         self.stock_hs = stock_half_spread_pct
         futs = df[df["inst"].isin(["IDF", "STF"])]
@@ -284,7 +346,33 @@ class DailyMarket:
     # ------------------------------------------------------------------ raw slices
     def _day_opts(self, sym: str, d: date) -> pd.DataFrame | None:
         sl = self._slices.get((sym, d))
-        return None if sl is None else self._opts.iloc[sl[0] : sl[1]]
+        if sl is None:
+            return None
+        g = self._opts.iloc[sl[0] : sl[1]]
+        if not self.filter_bad_prints:
+            return g
+        key = (sym, d)
+        cached = self._clean_recent.get(key)
+        if cached is not None:
+            return cached
+        if key not in self._bad_masks:
+            bar = self.daily.get(sym)
+            sc = float(g["underlying"].iloc[0])
+            so = float(bar.at[d, "open"]) if bar is not None and d in bar.index else sc
+            if bar is not None and d in bar.index:
+                sc = float(bar.at[d, "close"])
+            mask = bad_print_mask(g, d, sc, so)
+            self._bad_masks[key] = mask if mask.any() else None
+            self.n_bad_prints += int(mask.sum())
+        mask = self._bad_masks[key]
+        if mask is None:
+            return g
+        g = g.copy()
+        g.loc[g.index[mask], "volume"] = 0
+        if len(self._clean_recent) >= 32:  # small LRU: the engine walks days in order
+            self._clean_recent.pop(next(iter(self._clean_recent)))
+        self._clean_recent[key] = g
+        return g
 
     def _half_spread(self, sym: str, px: np.ndarray, traded: np.ndarray) -> np.ndarray:
         pct = self.index_hs if sym in INDEX_SYMBOLS else self.stock_hs
