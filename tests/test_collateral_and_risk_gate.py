@@ -586,3 +586,24 @@ def test_risk_gate_rejects_quote_less_entry_and_invalid_iron_fly_hedges() -> Non
         )
         with pytest.raises(ValueError):
             compute_defined_risk_and_reward(invalid)
+
+
+def test_risk_gate_rr_reason_shows_three_decimals_near_the_floor() -> None:
+    # 2026-12-03 live: credit R:R 0.099 against a 0.10 floor was logged as
+    # "Risk:Reward 0.10 below minimum 0.10".
+    gate = RiskGate(RiskConfig(min_credit_risk_reward=0.10), CollateralConfig(), ExecutionConfig())
+    now = datetime(2026, 11, 26, 10, 30, tzinfo=IST)
+    state = DailyRiskState(trading_date=now.date())
+    base = _credit_spread()
+    sell, buy = base.legs
+    plan = base.model_copy(
+        update={
+            "legs": [
+                sell.model_copy(update={"reference_price": 32.8, "bid": 32.75, "ask": 32.85}),
+                buy.model_copy(update={"reference_price": 14.72, "bid": 14.7, "ask": 14.75}),
+            ]
+        }
+    )
+    verdict = gate.evaluate_entry(plan, _account(), state, [], now)
+    assert verdict.approved is False
+    assert "Risk:Reward 0.099 below minimum 0.100" in verdict.reasons

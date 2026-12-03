@@ -73,7 +73,7 @@ class RiskGate:
         )
         if not col.meets_50_50_rule:
             warnings.append(
-                f"Cash-equivalent ratio {col.cash_equivalent_ratio:.2f} below 0.50"
+                f"Cash-equivalent ratio {col.cash_equivalent_ratio:.3f} below 0.500"
             )
 
         # 2. Kill-switch & daily drawdown check
@@ -244,7 +244,7 @@ class RiskGate:
             )
             if computed_rr < min_rr:
                 reasons.append(
-                    f"Risk:Reward {computed_rr:.2f} below minimum {min_rr:.2f}"
+                    f"Risk:Reward {computed_rr:.3f} below minimum {min_rr:.3f}"
                 )
 
         # 10. Collateral headroom, lot sizing & SEBI MPP check
@@ -338,8 +338,8 @@ class RiskGate:
                 if charge_pct > self.risk_cfg.max_charges_to_reward_pct:
                     reasons.append(
                         f"Estimated round-trip charges INR {est_charges:.0f} "
-                        f"({charge_pct:.1f}% of expected reward INR {total_expected_reward:.0f}) "
-                        f"exceed max {self.risk_cfg.max_charges_to_reward_pct:.1f}%"
+                        f"({charge_pct:.3f}% of expected reward INR {total_expected_reward:.0f}) "
+                        f"exceed max {self.risk_cfg.max_charges_to_reward_pct:.3f}%"
                     )
 
         if reasons:
