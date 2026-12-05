@@ -48,7 +48,13 @@ CRASH_BOOK = {"CRASH_PUT": "directional_c"}
 COMMUNITY_BOOKS = {"MANAGED_CONDOR": "premium_g", "CALENDAR": "vega"}
 # Backtest-only: the live advisory tracker assumes one expiry per trade and judges premium
 # targets/stops on credits only, so these cannot be alerted or shadow-scored yet.
-BACKTEST_ONLY = frozenset({"CALENDAR"})
+# Laddered SWING_CREDIT (2026-12-05 research, default off): extra concurrent SWING_CREDIT
+# positions per index, each in its own book. A rung fires only when the books before it are
+# occupied and no SWING_CREDIT-family entry was made on that symbol today (engine-enforced via
+# ladder_blocked), so the ladder adds at most one new entry per symbol per day.
+SC_LADDER_BOOKS = {"SWING_CREDIT_L2": "premium_l2", "SWING_CREDIT_L3": "premium_l3"}
+SC_FAMILY = ("SWING_CREDIT", *SC_LADDER_BOOKS)
+BACKTEST_ONLY = frozenset({"CALENDAR", *SC_LADDER_BOOKS})
 
 
 def book_of(strategy: str) -> str:
@@ -56,6 +62,8 @@ def book_of(strategy: str) -> str:
     directional book may be open at once (premium decay and trend exposure are separate bets)."""
     if strategy in POSITIONAL_PREMIUM:
         return "premium"
+    if strategy in SC_LADDER_BOOKS:
+        return SC_LADDER_BOOKS[strategy]
     if strategy in REGIME_PREMIUM_BOOKS:
         return REGIME_PREMIUM_BOOKS[strategy]
     if strategy in CRASH_BOOK:
@@ -173,11 +181,17 @@ class PlaybookParams:
     sc_stop_mult: float = 2.0
     sc_exit_days_before_expiry: int = 0  # 0 = flatten at the open on expiry day
     sc_min_iv: float | None = 11.0  # premium below ~11 IV lost money
+    sc_skip_dtes: tuple[int, ...] = ()  # research: skip entries at these DTEs (default none)
     # Bear call spreads in daily downtrends: off since 2026-11-30. They lost in 2010-19
     # (41 trades, -4k) and in the 2020-26 confirmation (315 trades, -108k) while the bull put
     # and condor sides made the money; skipping them took 2020-26 from ~22%/yr (DD 19.5%) to
     # ~29%/yr (DD 14.8%). Indian index downtrends snap back too often to sell calls into.
     sc_bear_side: bool = False
+    # Conditional call side (2026-12-05 research, default off = None): add the bear-call
+    # side only when a condition holds. "range": regime RANGE (uptrend -> iron condor,
+    # downtrend -> bear call); "below_dma": downtrend and spot below SMA50 -> bear call;
+    # "rally": uptrend and spot >= 3 daily ATR above the 5-session low -> iron condor.
+    sc_call_when: str | None = None
     # variance-risk-premium gate for SWING_CREDIT / MONTHLY_CONDOR: sell only when the ATM IV
     # of the traded expiry is at least this multiple of 20-session realised vol (None = off).
     # Tested 1.0 on 2010-19: SWING_CREDIT better, MONTHLY_CONDOR negative, book worse -> off.
@@ -264,6 +278,8 @@ class PlaybookParams:
     # intraday strategies stay at their previously tested ~2.5% of capital (0.36 x 7%).
     size_scales: tuple[tuple[str, float], ...] = (
         ("SWING_CREDIT", 0.98),
+        ("SWING_CREDIT_L2", 0.98),
+        ("SWING_CREDIT_L3", 0.98),
         ("SWING_TREND", 0.25),
         ("MONTHLY_CONDOR", 0.52),
         ("PANIC_PUT", 1.0),
@@ -523,7 +539,25 @@ def _range_condor(ctx: MarketContext, p: PlaybookParams) -> TradeIntent | None:
     )
 
 
-def _swing_credit(ctx: MarketContext, p: PlaybookParams) -> TradeIntent | None:
+def _sc_call_condition(ctx: MarketContext, when: str) -> bool:
+    """Research gate for SWING_CREDIT's conditional call side (PlaybookParams.sc_call_when)."""
+    if when == "range":
+        return ctx.regime == "RANGE"
+    if when == "below_dma":
+        return ctx.d_trend < 0 and ctx.sma50 is not None and ctx.spot < ctx.sma50
+    if when == "rally":
+        return (
+            ctx.d_trend > 0
+            and ctx.d_low5 is not None
+            and ctx.d_atr > 0
+            and ctx.spot - ctx.d_low5 >= 3.0 * ctx.d_atr
+        )
+    raise ValueError(f"unknown sc_call_when {when!r}")
+
+
+def _swing_credit(
+    ctx: MarketContext, p: PlaybookParams, name: str = "SWING_CREDIT"
+) -> TradeIntent | None:
     """Sell defined-risk premium near the close and hold for overnight theta.
 
     Regime-aware side selection: daily uptrend -> bull put spread, downtrend -> bear call
@@ -533,7 +567,7 @@ def _swing_credit(ctx: MarketContext, p: PlaybookParams) -> TradeIntent | None:
 
     if ctx.minutes_since_open < p.sc_entry_min or ctx.dte is None or ctx.atm_iv is None:
         return None
-    if not (p.sc_min_dte <= ctx.dte <= p.sc_max_dte):
+    if not (p.sc_min_dte <= ctx.dte <= p.sc_max_dte) or ctx.dte in p.sc_skip_dtes:
         return None
     if p.sc_min_iv is not None and ctx.atm_iv < p.sc_min_iv:
         return None
@@ -544,14 +578,17 @@ def _swing_credit(ctx: MarketContext, p: PlaybookParams) -> TradeIntent | None:
     if not _vrp_ok(ctx, ctx.atm_iv, p):
         return None
     trend = ctx.d_trend
-    if trend < 0 and not p.sc_bear_side:
+    extra_call = p.sc_call_when is not None and _sc_call_condition(ctx, p.sc_call_when)
+    if trend < 0 and not p.sc_bear_side and not extra_call:
         return None
-    short_call = call_k if trend <= 0 else None
+    short_call = call_k if (trend <= 0 or extra_call) else None
     short_put = put_k if trend >= 0 else None
-    direction = BULL if trend > 0 else (BEAR if trend < 0 else NEUTRAL)
-    structure = "iron_condor" if trend == 0 else "credit_spread"
+    if short_call is not None and short_put is not None:
+        direction, structure = NEUTRAL, "iron_condor"
+    else:
+        direction, structure = (BULL if short_put is not None else BEAR), "credit_spread"
     return TradeIntent(
-        strategy="SWING_CREDIT",
+        strategy=name,
         underlying=ctx.symbol,
         direction=direction,
         structure=structure,
@@ -572,6 +609,22 @@ def _swing_credit(ctx: MarketContext, p: PlaybookParams) -> TradeIntent | None:
             f"{ctx.dte}, shorts outside {p.sc_em_mult:.1f}x expected move {em:.0f}"
         ),
     )
+
+
+def _swing_credit_l2(ctx: MarketContext, p: PlaybookParams) -> TradeIntent | None:
+    return _swing_credit(ctx, p, "SWING_CREDIT_L2")
+
+
+def _swing_credit_l3(ctx: MarketContext, p: PlaybookParams) -> TradeIntent | None:
+    return _swing_credit(ctx, p, "SWING_CREDIT_L3")
+
+
+def ladder_blocked(strategy: str, symbol: str, memory: DayMemory) -> bool:
+    """A SWING_CREDIT ladder rung may not open if any SWING_CREDIT-family entry was already
+    made on ``symbol`` today. Only the rungs are checked, so SWING_CREDIT alone is unchanged."""
+    if strategy not in SC_LADDER_BOOKS:
+        return False
+    return any(memory.fired.get((symbol, s), 0) for s in SC_FAMILY)
 
 
 def _vrp_ok(ctx: MarketContext, iv: float | None, p: PlaybookParams) -> bool:
@@ -1029,6 +1082,8 @@ STRATEGIES = {
     "RANGE_FADE": _range_fade,
     "RANGE_CONDOR": _range_condor,
     "SWING_CREDIT": _swing_credit,
+    "SWING_CREDIT_L2": _swing_credit_l2,
+    "SWING_CREDIT_L3": _swing_credit_l3,
     "SWING_TREND": _swing_trend,
     "SWING_TREND_10": _swing_trend_10,
     "SWING_TREND_55": _swing_trend_55,
@@ -1060,6 +1115,8 @@ CONTRARIAN = {"PANIC_PUT"}
 ONE_SHOT_PER_DAY = {
     "RANGE_CONDOR",
     "SWING_CREDIT",
+    "SWING_CREDIT_L2",
+    "SWING_CREDIT_L3",
     "SWING_TREND",
     "SWING_TREND_10",
     "SWING_TREND_55",

@@ -39,6 +39,7 @@ from ai_automator.strategies.playbook import (
     PlaybookParams,
     TradeIntent,
     generate_intents,
+    ladder_blocked,
 )
 
 TF_MIN = {"5m": 5, "15m": 15, "1h": 60}
@@ -243,6 +244,10 @@ class EngineConfig:
     # bhavcopy OPEN print. On by default (pessimistic for liquid weeklies); thin far-month legs
     # (calendars, 45-DTE condors) print odd opens that fire and fill stops no live quote would.
     open_premium_stops: bool = True
+    # Research: per-symbol override of liquidity.max_bid_ask_spread_pct for the live-parity
+    # leg check, e.g. (("FINNIFTY", 2.5),) when those legs are priced with a wider modelled
+    # spread. Empty (default) = the config cap for every symbol.
+    spread_cap_pct_by_symbol: tuple[tuple[str, float], ...] = ()
 
 
 @dataclass
@@ -1056,6 +1061,8 @@ def run_playbook_backtest(
                     key = (sym, intent.book)
                     if key in book or key in pending:
                         continue
+                    if ladder_blocked(intent.strategy, sym, memory):
+                        continue
                     if violations:
                         blocked.append(
                             PlaybookTrade(
@@ -1099,13 +1106,16 @@ def run_playbook_backtest(
                         # and per-leg OI floor. Volume is not checked here (old bhavcopies
                         # count contracts, Upstox units); daily data only selects traded legs.
                         thin = []
+                        spread_cap = dict(cfg.spread_cap_pct_by_symbol).get(
+                            sym, liq.max_bid_ask_spread_pct
+                        )
                         for leg in plan.legs:
                             row = chain_df[chain_df["contract_symbol"] == leg.symbol]
                             mid = (leg.bid + leg.ask) / 2
                             if (
                                 row.empty
                                 or mid <= 0
-                                or (leg.ask - leg.bid) / mid * 100 > liq.max_bid_ask_spread_pct
+                                or (leg.ask - leg.bid) / mid * 100 > spread_cap
                                 or float(row["oi"].iloc[0])
                                 < liq.min_leg_oi_lots * max(1, leg.lot_size)
                             ):
