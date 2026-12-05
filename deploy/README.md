@@ -89,6 +89,9 @@ On start the bot sends **"Advisory daemon online"**. Then on weekdays:
 - 09:15 to the F&O close (15:30; from 2026-12-07 15:45 IST, `market_calendar.fo_close_time`):
   exit alerts for tracked advisories (stop, target, premium target/stop, positional time
   exits, 15:10 intraday squareoff), checked every 30 s.
+- Shadow books (`runtime.shadow_books`, `docs/shadow-books.md`): other strategies and
+  SWING_CREDIT variants scored on the same data with the live rules, never alerted, in
+  `data/shadow/<NAME>.db`. Summary: `.venv/bin/ai-automator shadow-report`.
 - NSE's cash closing auction (15:15-15:30; from 2026-12-07 15:30-15:40) freezes index values
   while options keep trading: spot stops see the last pre-auction value, then the auction
   close (the official close the backtest uses); premium exits stay live throughout.

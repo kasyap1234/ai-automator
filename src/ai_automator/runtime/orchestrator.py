@@ -120,6 +120,16 @@ class TradingEngineOrchestrator:
                 events=events_from_calendar(EventCalendar.from_yaml(config.storage.events_path)),
                 liquidity=config.liquidity,
             )
+        self.shadow = None
+        if self.rules_engine is not None and config.runtime.shadow_books:
+            from ai_automator.runtime.shadow import ShadowRunner
+
+            self.shadow = ShadowRunner(
+                self,
+                config.runtime.shadow_books,
+                config.runtime.shadow_dir,
+                self.rules_engine.params,
+            )
         self.paused_entries: bool = False
         self._session_date: date | None = None
         self._session_memory: list[dict[str, Any]] = []
@@ -373,18 +383,9 @@ class TradingEngineOrchestrator:
         self.advisory_tracker.resolve_unconfirmed_entries(now_ist)
         open_tracked = self.advisory_tracker.get_open_tracked(trading_date=now_ist.date())
         meta = {a.advisory_id: (a.strategy, a.direction) for a in open_tracked}
-        spot_by_sym: dict[str, float] = {}
-        for sym in {a.underlying for a in open_tracked}:
-            # judge spot exits on CLOSED 5m bars from TODAY (the backtest's bar-close rule);
-            # never on yesterday's close when the intraday feed is down or not yet open
-            try:
-                df = await self.provider.get_candles(sym, "5m", limit=3, as_of=now_ist)
-            except Exception as exc:
-                logger.warning("Spot for %s unavailable: %s", sym, exc)
-                continue
-            df = _closed_only(df, "5m", now_ist) if not df.empty else df
-            if not df.empty and df.index[-1].date() == now_ist.date():
-                spot_by_sym[sym] = float(df["close"].iloc[-1])
+        spot_by_sym = await self._closed_bar_spots(
+            sorted({a.underlying for a in open_tracked}), now_ist
+        )
         await self._fill_missing_spots(now_ist, open_tracked, spot_by_sym)
         leg_quotes: dict[str, Any] = {}
         symbols = sorted(
@@ -417,7 +418,27 @@ class TradingEngineOrchestrator:
         for alert in self.advisory_tracker.pending_alerts():
             if await self._deliver_alert(alert):
                 self.advisory_tracker.mark_alert_delivered(alert.alert_id)
+        if self.shadow is not None:
+            try:
+                await self.shadow.check_exits(now_ist, spot_by_sym)
+            except Exception as exc:
+                logger.warning("Shadow exit check failed: %s", exc)
         return alerts
+
+    async def _closed_bar_spots(self, symbols: list[str], now_ist: datetime) -> dict[str, float]:
+        """Spot = close of today's last CLOSED 5m bar (the backtest's bar-close rule); never
+        yesterday's close when the intraday feed is down or not yet open."""
+        out: dict[str, float] = {}
+        for sym in symbols:
+            try:
+                df = await self.provider.get_candles(sym, "5m", limit=3, as_of=now_ist)
+            except Exception as exc:
+                logger.warning("Spot for %s unavailable: %s", sym, exc)
+                continue
+            df = _closed_only(df, "5m", now_ist) if not df.empty else df
+            if not df.empty and df.index[-1].date() == now_ist.date():
+                out[sym] = float(df["close"].iloc[-1])
+        return out
 
     async def _fill_missing_spots(
         self, now_ist: datetime, open_tracked: list, spot_by_sym: dict[str, float]
@@ -460,10 +481,13 @@ class TradingEngineOrchestrator:
                 self._blind_spot_warned.discard(key)
                 logger.error("Blind-spot warning for %s not delivered: %s", sym, exc)
 
-    def _tracked_as_positions(self, now_ist: datetime) -> list[ActivePosition]:
+    def _tracked_as_positions(
+        self, now_ist: datetime, tracker: AdvisoryTracker | None = None
+    ) -> list[ActivePosition]:
         """Open tracked advisories as pseudo-positions so caps/locks work in advisory mode."""
         out: list[ActivePosition] = []
-        for a in self.advisory_tracker.get_open_tracked(trading_date=now_ist.date()):
+        tracker = tracker or self.advisory_tracker
+        for a in tracker.get_open_tracked(trading_date=now_ist.date()):
             try:
                 out.append(
                     ActivePosition(
@@ -604,6 +628,71 @@ class TradingEngineOrchestrator:
             )
         return "Stop/target on spot (>= 2R); flat by 15:10 IST."
 
+    def _advisory_from(self, rp, verdict: RiskVerdict, now_ist: datetime) -> StrategyAdvisory:
+        """Advisory card for an approved rules proposal (live alerts and shadow books)."""
+        it = rp.intent
+        product = "NRML" if it.holding == "swing" else "MIS"
+        plan = rp.plan
+        lot = plan.legs[0].lot_size if plan.legs else 0
+        advisory = StrategyAdvisory(
+            timestamp=now_ist,
+            regime=it.strategy,
+            underlying=plan.underlying,
+            should_trade=True,
+            verdict_label="TAKE_TRADE",
+            action=plan.action.value,
+            direction=plan.direction.value,
+            legs_summary=[
+                f"{leg.side.value} {leg.symbol} @ {leg.reference_price:.2f}"
+                for leg in plan.legs
+            ],
+            approved_lots=verdict.approved_lots,
+            total_quantity=verdict.approved_lots * lot,
+            position_size_scale=plan.position_size_scale,
+            max_loss_cap_inr=verdict.max_loss_cap_inr,
+            estimated_margin_inr=verdict.estimated_margin_inr,
+            computed_rr=verdict.computed_rr,
+            invalidation_low=plan.invalidation_price_low,
+            invalidation_high=plan.invalidation_price_high,
+            target_price=plan.target_underlying_price,
+            initial_thesis=it.reason,
+            counter_argument=(
+                "All 4 checks passed (event, MTF trend, OI wall room, repeat failure)"
+            ),
+            risk_flags=[w for w in verdict.warnings if w.startswith("MIN_LOT")],
+            final_decision_rationale=f"Rules playbook {it.strategy}",
+            product=product,
+            strategy=it.strategy,
+            expiry=plan.legs[0].expiry.isoformat() if plan.legs else None,
+            exit_plan=self._exit_plan_text(it),
+            max_hold_days=it.max_hold_days if it.holding == "swing" else None,
+            exit_days_before_expiry=it.exit_days_before_expiry,
+            legs=[
+                {
+                    "symbol": leg.symbol,
+                    "side": leg.side.value,
+                    "option_type": leg.option_type.value,
+                    "strike": leg.strike,
+                    "bid": leg.bid,
+                    "ask": leg.ask,
+                    "ratio": leg.ratio,
+                    "lot_size": leg.lot_size,
+                    "delta": leg.delta,
+                }
+                for leg in plan.legs
+            ],
+            entry_credit=self._entry_credit(plan),
+            premium_target_pct=it.premium_target_pct,
+            premium_stop_mult=it.premium_stop_mult,
+        )
+        stop_pnl, target_pnl = self._delta_pnl_at_levels(
+            advisory, rp.context.spot, verdict.approved_lots
+        )
+        advisory = advisory.model_copy(
+            update={"est_pnl_at_stop_inr": stop_pnl, "est_pnl_at_target_inr": target_pnl}
+        )
+        return advisory
+
     async def _run_rules_cycle(self, now_ist: datetime) -> CycleResult:
         """Deterministic playbook cycle: rules -> checklist -> RiskGate -> Telegram advisory."""
         assert self.rules_engine is not None
@@ -640,65 +729,7 @@ class TradingEngineOrchestrator:
                 reasons = "; ".join(verdict.reasons)
                 notes.append(f"{it.underlying} {it.strategy} risk gate: {reasons}")
                 continue
-            plan = rp.plan
-            lot = plan.legs[0].lot_size if plan.legs else 0
-            advisory = StrategyAdvisory(
-                timestamp=now_ist,
-                regime=it.strategy,
-                underlying=plan.underlying,
-                should_trade=True,
-                verdict_label="TAKE_TRADE",
-                action=plan.action.value,
-                direction=plan.direction.value,
-                legs_summary=[
-                    f"{leg.side.value} {leg.symbol} @ {leg.reference_price:.2f}"
-                    for leg in plan.legs
-                ],
-                approved_lots=verdict.approved_lots,
-                total_quantity=verdict.approved_lots * lot,
-                position_size_scale=plan.position_size_scale,
-                max_loss_cap_inr=verdict.max_loss_cap_inr,
-                estimated_margin_inr=verdict.estimated_margin_inr,
-                computed_rr=verdict.computed_rr,
-                invalidation_low=plan.invalidation_price_low,
-                invalidation_high=plan.invalidation_price_high,
-                target_price=plan.target_underlying_price,
-                initial_thesis=it.reason,
-                counter_argument=(
-                    "All 4 checks passed (event, MTF trend, OI wall room, repeat failure)"
-                ),
-                risk_flags=[w for w in verdict.warnings if w.startswith("MIN_LOT")],
-                final_decision_rationale=f"Rules playbook {it.strategy}",
-                product=product,
-                strategy=it.strategy,
-                expiry=plan.legs[0].expiry.isoformat() if plan.legs else None,
-                exit_plan=self._exit_plan_text(it),
-                max_hold_days=it.max_hold_days if it.holding == "swing" else None,
-                exit_days_before_expiry=it.exit_days_before_expiry,
-                legs=[
-                    {
-                        "symbol": leg.symbol,
-                        "side": leg.side.value,
-                        "option_type": leg.option_type.value,
-                        "strike": leg.strike,
-                        "bid": leg.bid,
-                        "ask": leg.ask,
-                        "ratio": leg.ratio,
-                        "lot_size": leg.lot_size,
-                        "delta": leg.delta,
-                    }
-                    for leg in plan.legs
-                ],
-                entry_credit=self._entry_credit(plan),
-                premium_target_pct=it.premium_target_pct,
-                premium_stop_mult=it.premium_stop_mult,
-            )
-            stop_pnl, target_pnl = self._delta_pnl_at_levels(
-                advisory, rp.context.spot, verdict.approved_lots
-            )
-            advisory = advisory.model_copy(
-                update={"est_pnl_at_stop_inr": stop_pnl, "est_pnl_at_target_inr": target_pnl}
-            )
+            advisory = self._advisory_from(rp, verdict, now_ist)
             cutoff = self.config.runtime.positional_entry_send_cutoff_ist
             if product == "NRML" and cutoff:
                 ch, cm = (int(x) for x in cutoff.split(":"))
@@ -826,7 +857,14 @@ class TradingEngineOrchestrator:
                 ],
             )
         if self.rules_engine is not None:
-            return await self._run_rules_cycle(now_ist)
+            result = await self._run_rules_cycle(now_ist)
+            if self.shadow is not None:
+                # after the live alerts went out, on the same cached market data
+                try:
+                    result.notes.extend(self.shadow.run_cycle(now_ist))
+                except Exception as exc:
+                    logger.warning("Shadow cycle failed: %s", exc)
+            return result
 
         scan_report = await self.scanner.run_scan(as_of=now_ist, render_charts=render_charts)
         briefs_by_sym = {b.universe_item.symbol: b for b in scan_report.shortlisted}

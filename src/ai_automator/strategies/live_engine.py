@@ -88,6 +88,8 @@ class RulesDecisionEngine:
         self.liquidity = liquidity or LiquidityConfig()
         self._day: date | None = None
         self.memory = DayMemory()
+        self.last_inputs: list[tuple[MarketContext, pd.DataFrame]] = []
+        self.last_inputs_at: datetime | None = None
 
     def _roll_day(self, now: datetime) -> None:
         if self._day != now.date():
@@ -178,6 +180,9 @@ class RulesDecisionEngine:
     async def propose(self, now: datetime, symbols: list[str]) -> list[RulesProposal]:
         self._roll_day(now)
         out: list[RulesProposal] = []
+        # the cycle's market inputs, kept so shadow books can be scored on the same data
+        self.last_inputs: list[tuple[MarketContext, pd.DataFrame]] = []
+        self.last_inputs_at: datetime | None = now
         try:
             benchmark = await self._benchmark_change(now)
         except Exception as exc:
@@ -194,37 +199,49 @@ class RulesDecisionEngine:
                     "%s: no context (%s)", sym, "no option chain" if ctx else "no closed bars today"
                 )
                 continue
-            for intent, violations in generate_intents(ctx, self.memory, self.params, self.events):
-                plan = None
-                if not violations:
-                    plan = build_plan_from_intent(intent, chain, pd.Timestamp(now))
-                    if plan is not None:
-                        # Validate the selected hedge legs, not merely ATM liquidity. Keep
-                        # selection and strategy rules unchanged; an unsafe basket is rejected.
-                        liq = self.liquidity
-                        for leg in plan.legs:
-                            rows = chain[chain["contract_symbol"] == leg.symbol]
-                            mid = (leg.bid + leg.ask) / 2
-                            lot = max(1, leg.lot_size)
-                            if (
-                                rows.empty
-                                or leg.bid <= 0
-                                or leg.ask < leg.bid
-                                or mid <= 0
-                                or (leg.ask - leg.bid) / mid * 100 > liq.max_bid_ask_spread_pct
-                                or int(rows.iloc[0]["oi"]) < liq.min_leg_oi_lots * lot
-                                or int(rows.iloc[0]["volume"]) < liq.min_leg_volume_lots * lot
-                            ):
-                                violations.append(
-                                    f"Selected leg {leg.symbol} fails liquidity checks"
-                                )
-                        plan = plan.model_copy(
-                            update={
-                                "product": "NRML" if intent.holding == "swing" else "MIS",
-                                "book": intent.book,
-                            }
-                        )
-                out.append(RulesProposal(intent, plan, violations, ctx))
+            self.last_inputs.append((ctx, chain))
+            out.extend(self.proposals_for(ctx, chain, now, self.params, self.memory))
+        return out
+
+    def proposals_for(
+        self,
+        ctx: MarketContext,
+        chain: pd.DataFrame,
+        now: datetime,
+        params: PlaybookParams,
+        memory: DayMemory,
+    ) -> list[RulesProposal]:
+        """Playbook intents for one symbol's context, with plans and leg liquidity checks."""
+        out: list[RulesProposal] = []
+        for intent, violations in generate_intents(ctx, memory, params, self.events):
+            plan = None
+            if not violations:
+                plan = build_plan_from_intent(intent, chain, pd.Timestamp(now))
+                if plan is not None:
+                    # Validate the selected hedge legs, not merely ATM liquidity. Keep
+                    # selection and strategy rules unchanged; an unsafe basket is rejected.
+                    liq = self.liquidity
+                    for leg in plan.legs:
+                        rows = chain[chain["contract_symbol"] == leg.symbol]
+                        mid = (leg.bid + leg.ask) / 2
+                        lot = max(1, leg.lot_size)
+                        if (
+                            rows.empty
+                            or leg.bid <= 0
+                            or leg.ask < leg.bid
+                            or mid <= 0
+                            or (leg.ask - leg.bid) / mid * 100 > liq.max_bid_ask_spread_pct
+                            or int(rows.iloc[0]["oi"]) < liq.min_leg_oi_lots * lot
+                            or int(rows.iloc[0]["volume"]) < liq.min_leg_volume_lots * lot
+                        ):
+                            violations.append(f"Selected leg {leg.symbol} fails liquidity checks")
+                    plan = plan.model_copy(
+                        update={
+                            "product": "NRML" if intent.holding == "swing" else "MIS",
+                            "book": intent.book,
+                        }
+                    )
+            out.append(RulesProposal(intent, plan, violations, ctx))
         return out
 
 

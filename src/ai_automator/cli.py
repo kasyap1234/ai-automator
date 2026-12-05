@@ -564,6 +564,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("--end", default=None, help="Last session (default: dataset end)")
     p_cmp.add_argument("--csv", default="data/live_compare/latest.csv")
 
+    p_sh = sub.add_parser(
+        "shadow-report", help="Summarise the shadow books (strategies scored without alerts)"
+    )
+    p_sh.add_argument("--config", default="config/settings.yaml")
+    p_sh.add_argument("--dir", default=None, help="Shadow dir (default: runtime.shadow_dir)")
+
     return parser
 
 
@@ -636,6 +642,11 @@ def main(argv: list[str] | None = None) -> int:
                 _Path(args.csv) if args.csv else None,
             )
         )
+        return 0
+    if args.command == "shadow-report":
+        from ai_automator.runtime.shadow import shadow_report
+
+        print(shadow_report(args.dir or load_config(args.config).runtime.shadow_dir))
         return 0
     return 1
 

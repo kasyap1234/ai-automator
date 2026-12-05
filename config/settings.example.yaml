@@ -143,6 +143,22 @@ runtime:
   # before 15:30); exit alerts are unaffected
   positional_entry_send_cutoff_ist: "15:22"
   feed_disconnect_alert_seconds: 30
+  # Shadow books (docs/shadow-books.md): scored on the live data with the live entry and exit
+  # rules, never alerted, one SQLite file each in shadow_dir. `ai-automator shadow-report`.
+  # Forward evidence for re-adding a sleeve or loosening SWING_CREDIT; judge only after
+  # ~6 months / 40+ trades per book, like the live book.
+  shadow_dir: "data/shadow"
+  shadow_books:
+    # the sleeves cut on 2026-12-02 (no measurable edge in the backtest)
+    - {name: SWING_TREND, strategies: [SWING_TREND]}
+    - {name: MONTHLY_CONDOR, strategies: [MONTHLY_CONDOR]}
+    - {name: PANIC_PUT, strategies: [PANIC_PUT]}
+    - {name: MONTHLY_PUT, strategies: [MONTHLY_PUT]}
+    # SWING_CREDIT loosened for more trades. Each also takes the live bull-put signals;
+    # compare the extra trades (bear calls / DTE 1 or 6-7 / IV < 11) via shadow_signals.
+    - {name: SC_BEAR_CALLS, strategies: [SWING_CREDIT], params: {sc_bear_side: true}}
+    - {name: SC_DTE_1_7, strategies: [SWING_CREDIT], params: {sc_min_dte: 1, sc_max_dte: 7}}
+    - {name: SC_NO_IV_FLOOR, strategies: [SWING_CREDIT], params: {sc_min_iv: null}}
 
 telegram:
   enabled: true  # sends nothing until TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID are set

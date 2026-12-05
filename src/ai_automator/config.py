@@ -186,6 +186,30 @@ class StorageConfig(BaseModel):
     events_path: str = "config/events.yaml"
 
 
+class ShadowBookConfig(BaseModel):
+    """A strategy set scored live without alerts (see runtime/shadow.py)."""
+
+    name: str = Field(pattern=r"^[A-Z0-9_]+$")
+    strategies: list[str] = Field(min_length=1)
+    # PlaybookParams overrides, e.g. {"sc_bear_side": true}
+    params: dict[str, object] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _known(self) -> ShadowBookConfig:
+        from dataclasses import fields
+
+        from ai_automator.strategies.playbook import STRATEGIES, PlaybookParams
+
+        unknown = [s for s in self.strategies if s not in STRATEGIES]
+        if unknown:
+            raise ValueError(f"shadow book {self.name}: unknown strategies {unknown}")
+        names = {f.name for f in fields(PlaybookParams)}
+        bad = [k for k in self.params if k not in names or k == "enabled"]
+        if bad:
+            raise ValueError(f"shadow book {self.name}: unknown playbook params {bad}")
+        return self
+
+
 class RuntimeConfig(BaseModel):
     # "rules": deterministic multi-regime playbook (backtested); "ai": LLM debate graph
     decision_engine: Literal["ai", "rules"] = "ai"
@@ -205,6 +229,17 @@ class RuntimeConfig(BaseModel):
     # place 2-4 legs by hand. Exit alerts are unaffected. None = no cutoff.
     positional_entry_send_cutoff_ist: str | None = None
     feed_disconnect_alert_seconds: int = Field(default=30, ge=5, le=300)
+    # Shadow books: score other strategies / parameter variants on the live data with the
+    # live entry and exit rules, never alerting. One SQLite file per book in shadow_dir.
+    shadow_books: list[ShadowBookConfig] = Field(default_factory=list)
+    shadow_dir: str = "data/shadow"
+
+    @model_validator(mode="after")
+    def _unique_shadow_names(self) -> RuntimeConfig:
+        names = [b.name for b in self.shadow_books]
+        if len(names) != len(set(names)):
+            raise ValueError("shadow_books names must be unique")
+        return self
 
 
 class TelegramConfig(BaseModel):
