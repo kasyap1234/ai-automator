@@ -20,7 +20,7 @@ from ai_automator.risk.collateral import (
     compute_collateral_summary,
     compute_defined_risk_and_reward,
 )
-from ai_automator.risk.stress import max_lots_within_cap
+from ai_automator.risk.stress import max_lots_within_cap, plan_stress_legs, side_losses
 
 INDEX_CORRELATION_BUCKET = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"}
 
@@ -195,6 +195,12 @@ class RiskGate:
             reasons.append("Entry requires positive, non-crossed bid/ask quotes on every leg")
         risk_per_lot = 0.0
         reward_per_lot = 0.0
+        naked = plan.naked_risk_per_unit is not None
+        if naked and plan.strategy not in self.risk_cfg.naked_strategies:
+            reasons.append(
+                f"Naked (undefined-risk) plan from {plan.strategy or 'unknown strategy'} is not "
+                "allowed (risk.naked_strategies)"
+            )
         try:
             risk_per_lot, reward_per_lot = compute_defined_risk_and_reward(plan)
         except ValueError as exc:
@@ -239,7 +245,7 @@ class RiskGate:
             }
             min_rr = (
                 self.risk_cfg.min_credit_risk_reward
-                if plan.action in credit_actions
+                if plan.action in credit_actions or naked
                 else self.risk_cfg.min_risk_reward
             )
             if computed_rr < min_rr:
@@ -288,7 +294,14 @@ class RiskGate:
         # 11. Portfolio crash cap: all open structures + this one, losing together if the
         # market gaps through every strike on one side (see risk/stress.py)
         crash_pct = self.risk_cfg.max_crash_loss_pct
-        if crash_pct > 0 and approved_lots >= 1 and plan.legs:
+        if naked and approved_lots >= 1 and plan.legs:
+            gap = self.risk_cfg.crash_gap_pct
+            d, u = side_losses(plan_stress_legs(plan, approved_lots), gap)
+            warnings.append(
+                f"NAKED: loss is not capped. A {gap:g}% gap past a short strike loses about "
+                f"INR {max(d, u):,.0f}; the stop at INR {max_loss_cap:,.0f} assumes it fills"
+            )
+        if crash_pct > 0 and approved_lots >= 1 and plan.legs and not naked:
             cap_inr = col.total_effective_capital_inr * crash_pct / 100.0
             fit, book, per_lot = max_lots_within_cap(
                 plan, active_positions, cap_inr, approved_lots

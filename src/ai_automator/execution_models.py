@@ -94,6 +94,11 @@ class TradePlan(BaseModel):
     position_size_scale: float = Field(default=1.0, gt=0.0, le=1.0)
     product: Literal["MIS", "NRML"] = "MIS"  # NRML = positional (held overnight)
     book: str = ""  # strategy family slot (rules engine); "" = legacy one-slot-per-underlying
+    strategy: str = ""  # rules-engine strategy name ("" for legacy/AI plans)
+    # Undefined-risk (naked short) plans only: the per-unit loss at the strategy's premium stop,
+    # used as the risk for sizing and R:R. The gate accepts such plans only for strategies in
+    # risk.naked_strategies (docs/strategy-review-round3-2026-12-05.md).
+    naked_risk_per_unit: float | None = Field(default=None, gt=0)
     thesis: str = ""
     devils_advocate_notes: str = ""
     final_decision_notes: str = ""

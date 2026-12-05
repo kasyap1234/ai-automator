@@ -143,6 +143,37 @@ Wings at 3x straddle lose money.
 - **So the edge is the naked version only.** Running it in the bot needs an undefined-risk
   exception in the risk gate.
 
+### Engine backtest with live parity, and go-live (2026-12-05)
+
+The user chose to run the naked version live. It is built as `FAR_STRANGLE`:
+- NIFTY only, 1 lot (`fs_max_lots`);
+- at the 15:15 decision 2 sessions before expiry, sell the CE and PE 1.6 expected moves out;
+- close when the loss reaches 2x the credit (cost to close 3x), else at the expiry-day open,
+  like every positional trade.
+
+The risk gate accepts naked plans only for `risk.naked_strategies`. It sizes them on the
+premium-stop loss and exempts them from the crash cap. The alert says the loss is not capped and
+shows a 10% gap loss (about INR 1.6L per lot). Naked positions are left out of the crash book
+that other entries are checked against.
+
+Engine results, %/yr on INR 4L (MTM max drawdown):
+
+| Book | 2010-19 | 2020-Jul24 | Jul24-Nov26 | Nov24-Nov26 |
+|---|---|---|---|---|
+| FAR_STRANGLE alone, NIFTY+BANKNIFTY history | +0.7 (3.1%), 120 trades, 9/10 yrs + | +1.4 (5.7%), 4/5 yrs | +4.9 (3.8%) | +5.8 (3.8%) |
+| FAR_STRANGLE alone, NIFTY | 2 trades | +0.6 (1.3%) | +4.7 (3.8%) | +5.4 (3.8%), 68 trades, 87% win |
+| SWING_CREDIT alone | +0.5 (6.7%) | +11.5 (16.6%) | +6.8 (3.4%) | +6.2 (3.4%) |
+| SWING_CREDIT + FAR_STRANGLE (NIFTY) | +0.5 (6.5%) | +12.2 (16.5%) | +10.7 (3.8%) | +10.7 (3.8%) |
+
+- **Correlation:** weekly P&L correlation with SWING_CREDIT is 0.00 (2020-24) and -0.21
+  (Jul24-Nov26).
+- **Liquidity:** the 1.5% leg spread check rejects the far call in about a third of weeks, and
+  in nearly all weeks before 2020. Live will reject the same legs.
+- **Doubled costs:** the same trades lose about INR 10-20 each.
+- **Why the engine earns less than the standalone script** (INR 21k a year vs 33k per lot now):
+  the expiry-day open exit and the spread check.
+- **Remaining risk:** gap risk past the stop. A 10% gap would cost about INR 1.6L per lot.
+
 ## What next
 
 1. **Far-OTM strangle.**

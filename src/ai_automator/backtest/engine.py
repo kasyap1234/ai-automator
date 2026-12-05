@@ -404,6 +404,7 @@ def build_plan_from_intent(
 
     legs: list[TradeLeg] = []
     est_reward: float | None = None
+    naked_risk: float | None = None
     if intent.structure == "debit_spread":
         if intent.direction == PositionDirection.BULLISH:
             b = _pick(ce, atm, +1)
@@ -439,6 +440,20 @@ def build_plan_from_intent(
         if not legs:
             return None
         action = TradeAction.IRON_CONDOR if len(legs) == 4 else TradeAction.CREDIT_SPREAD
+    elif intent.structure == "short_strangle":
+        # naked: sell the CE and PE at the intent's strikes, no wings
+        if intent.short_call is None or intent.short_put is None:
+            return None
+        sc = _pick(ce, intent.short_call, +1)
+        sp = _pick(pe, intent.short_put, -1)
+        if sc is None or sp is None or sc["strike"] <= spot or sp["strike"] >= spot:
+            return None
+        legs = [leg(sc, OrderSide.SELL, OptionType.CE), leg(sp, OrderSide.SELL, OptionType.PE)]
+        credit = sum(lg.bid for lg in legs)
+        if credit <= 0 or intent.premium_stop_mult is None:
+            return None
+        naked_risk = intent.premium_stop_mult * credit
+        action = TradeAction.STRANGLE
     elif intent.structure == "calendar":
         cal = _calendar_legs(intent, chain, exps, exp, ce, pe, spot, today, leg)
         if cal is None:
@@ -464,11 +479,23 @@ def build_plan_from_intent(
         invalidation_price_low=intent.stop_low,
         invalidation_price_high=intent.stop_high,
         target_underlying_price=intent.target,
-        estimated_margin_per_lot_inr=45_000.0 if is_index else 60_000.0,
+        estimated_margin_per_lot_inr=(
+            NAKED_MARGIN_PCT * spot * legs[0].lot_size
+            if naked_risk is not None
+            else (45_000.0 if is_index else 60_000.0)
+        ),
         position_size_scale=max(0.25, min(1.0, intent.size_scale)),
         thesis=f"{intent.strategy}: {intent.reason}",
         estimated_reward_per_unit=est_reward,
+        strategy=intent.strategy,
+        naked_risk_per_unit=naked_risk,
+        lots_cap=max(1, min(50, getattr(intent, "lots_cap", 50))),
     )
+
+
+# naked short strangle margin per lot as a share of notional (SPAN + ELM, about INR 2L for one
+# NIFTY lot in 2026); the gate checks it against collateral headroom
+NAKED_MARGIN_PCT = 0.12
 
 
 def _calendar_legs(intent, chain, exps, exp, ce, pe, spot, today, leg):
@@ -588,9 +615,7 @@ def _mark_cost_to_close(mkt: PlaybookMarket, o: _Open, snap: pd.Timestamp) -> fl
     return total
 
 
-def _close_at(
-    mkt, o: _Open, sym: str, prices: dict[str, tuple[float, bool]], ticks: int
-) -> None:
+def _close_at(mkt, o: _Open, sym: str, prices: dict[str, tuple[float, bool]], ticks: int) -> None:
     """Close every open lot at given per-leg mids (intraday stress exits), bid/ask aware."""
     for leg in o.pos.legs:
         mid, traded = prices[leg.symbol]
@@ -738,8 +763,7 @@ class PlaybookResult:
     def by_strategy(self) -> dict[str, dict]:
         names = sorted({t.strategy for t in self.trades})
         return {
-            n: self.summary([t for t in self.trades if t.strategy == n], strategy=n)
-            for n in names
+            n: self.summary([t for t in self.trades if t.strategy == n], strategy=n) for n in names
         }
 
 
@@ -815,14 +839,17 @@ def _exit_reason(
     judge_premium = open_premium_stops or not at_open
     if judge_premium and it.structure == "calendar" and not _calendar_quotes_sane(mkt, o, now):
         judge_premium = False  # sold leg priced at or above the bought leg: a bad print
-    if judge_premium and it.premium_target_pct is not None and o.net_entry < 0:
+    has_premium_exit = it.premium_target_pct is not None or it.premium_stop_mult is not None
+    if judge_premium and has_premium_exit and o.net_entry < 0:
         snap = mkt.snapshot_at_or_before(it.underlying, now)
         val = _mark_cost_to_close(mkt, o, snap) if snap is not None else None
         if val is not None:
             credit = -o.net_entry
             pnl_unit = val + credit
-            if pnl_unit >= it.premium_target_pct * credit and (
-                open_premium_targets or not at_open
+            if (
+                it.premium_target_pct is not None
+                and pnl_unit >= it.premium_target_pct * credit
+                and (open_premium_targets or not at_open)
             ):
                 return "TARGET"
             if it.premium_stop_mult is not None and -pnl_unit >= it.premium_stop_mult * credit:

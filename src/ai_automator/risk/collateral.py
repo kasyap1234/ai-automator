@@ -125,6 +125,24 @@ def compute_defined_risk_and_reward(plan: TradePlan) -> tuple[float, float]:
     buys = [leg for leg in plan.legs if leg.side == OrderSide.BUY]
     sells = [leg for leg in plan.legs if leg.side == OrderSide.SELL]
 
+    if plan.naked_risk_per_unit is not None:
+        # Undefined-risk short strangle: the risk is the loss at the strategy's premium stop
+        # (gaps can lose more; the gate only allows this for risk.naked_strategies)
+        if plan.action != TradeAction.STRANGLE or buys or len(sells) != 2:
+            raise ValueError("A naked plan must be a STRANGLE of exactly 2 SELL legs")
+        if {leg.option_type for leg in sells} != {OptionType.CE, OptionType.PE}:
+            raise ValueError("A naked strangle needs one CE and one PE")
+        if len({leg.expiry for leg in sells}) != 1 or len({leg.lot_size for leg in sells}) != 1:
+            raise ValueError("Naked strangle legs must share expiry and lot size")
+        credit = sum(leg.reference_price * leg.ratio for leg in sells)
+        if credit <= 0:
+            raise ValueError("A naked strangle must collect a positive credit")
+        lot_size = sells[0].lot_size
+        return (
+            round(plan.naked_risk_per_unit * lot_size, 2),
+            round(credit * lot_size, 2),
+        )
+
     if plan.action == TradeAction.BUY_OPTION:
         if len(buys) != 1 or sells:
             raise ValueError("BUY_OPTION requires exactly 1 BUY leg and 0 SELL legs")

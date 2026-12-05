@@ -21,7 +21,9 @@ from typing import Literal
 from ai_automator.execution_models import PositionDirection
 from ai_automator.strategies.features import MarketContext
 
-Structure = Literal["debit_spread", "credit_spread", "iron_condor", "buy_option", "calendar"]
+Structure = Literal[
+    "debit_spread", "credit_spread", "iron_condor", "buy_option", "calendar", "short_strangle"
+]
 
 BULL = PositionDirection.BULLISH
 BEAR = PositionDirection.BEARISH
@@ -55,6 +57,10 @@ COMMUNITY_BOOKS = {"MANAGED_CONDOR": "premium_g", "CALENDAR": "vega"}
 SC_LADDER_BOOKS = {"SWING_CREDIT_L2": "premium_l2", "SWING_CREDIT_L3": "premium_l3"}
 SC_FAMILY = ("SWING_CREDIT", *SC_LADDER_BOOKS)
 BACKTEST_ONLY = frozenset({"CALENDAR", *SC_LADDER_BOOKS})
+# Naked far-OTM weekly strangle (docs/strategy-review-round3-2026-12-05.md): its own book, so it
+# can sit beside SWING_CREDIT on NIFTY. Undefined risk: the risk gate accepts it only when it is
+# listed in risk.naked_strategies, sizes it on its premium stop and caps it at fs_max_lots.
+NAKED_BOOKS = {"FAR_STRANGLE": "naked"}
 
 
 def book_of(strategy: str) -> str:
@@ -70,6 +76,8 @@ def book_of(strategy: str) -> str:
         return CRASH_BOOK[strategy]
     if strategy in COMMUNITY_BOOKS:
         return COMMUNITY_BOOKS[strategy]
+    if strategy in NAKED_BOOKS:
+        return NAKED_BOOKS[strategy]
     if strategy in POSITIONAL_DIRECTIONAL:
         lb = TREND_LOOKBACKS[strategy]
         return "directional" if lb == 20 else f"directional{lb}"
@@ -106,6 +114,8 @@ class TradeIntent:
     # debit structures: close at +take x debit or -stop x debit (bid/ask liquidation value)
     debit_take_pct: float | None = None
     debit_stop_pct: float | None = None
+    # short_strangle: undefined-risk; the plan carries the stop-based risk and this lot cap
+    lots_cap: int = 50
 
     @property
     def book(self) -> str:
@@ -273,6 +283,18 @@ class PlaybookParams:
     cp_stop_datr: float = 1.0
     cp_target_r: float = 3.0
     cp_max_hold_days: int = 5
+    # FAR_STRANGLE (naked far-OTM weekly strangle, community "Friday 5-delta strangle";
+    # docs/strategy-review-round3-2026-12-05.md): at the 15:15 decision fs_sessions sessions
+    # before the nearest expiry, sell the CE and PE fs_em_mult expected moves from spot
+    # (1.6 EM ~ 2x the ATM straddle ~ 5 delta); close when the loss reaches fs_stop_mult x the
+    # credit (cost to close = 3x credit), else at the expiry-day open. NIFTY only: the only
+    # NSE index with weeklies now, and INR 4L carries one naked lot.
+    fs_sessions: int = 2
+    fs_em_mult: float = 1.6
+    fs_stop_mult: float = 2.0
+    fs_min_iv: float | None = None
+    fs_symbols: tuple[str, ...] = ("NIFTY",)
+    fs_max_lots: int = 1
     # per-strategy risk weights; 1.0 = full max_risk_per_trade_pct. Positional weights are
     # inverse weekly-P&L volatility measured on 2010-2019 only (then confirmed on 2020-2026);
     # intraday strategies stay at their previously tested ~2.5% of capital (0.36 x 7%).
@@ -287,6 +309,7 @@ class PlaybookParams:
         ("CRASH_PUT", 0.25),
         ("MANAGED_CONDOR", 0.52),
         ("CALENDAR", 1.0),  # sized on the whole debit; the debit stop loses ~0.4 of it
+        ("FAR_STRANGLE", 1.0),  # sized on the stop loss, capped at fs_max_lots
         ("TREND_ORB", 0.36),
         ("TREND_PULLBACK", 0.36),
         ("RANGE_FADE", 0.36),
@@ -383,9 +406,7 @@ def _trend_orb(ctx: MarketContext, p: PlaybookParams) -> TradeIntent | None:
         return None
     direction = BULL if up else BEAR
     rng = ctx.orb_high - ctx.orb_low
-    structural = (
-        ctx.orb_high - p.orb_stop_frac * rng if up else ctx.orb_low + p.orb_stop_frac * rng
-    )
+    structural = ctx.orb_high - p.orb_stop_frac * rng if up else ctx.orb_low + p.orb_stop_frac * rng
     stop, target = _directional_levels(ctx, direction, structural, p)
     return TradeIntent(
         strategy="TREND_ORB",
@@ -627,6 +648,50 @@ def ladder_blocked(strategy: str, symbol: str, memory: DayMemory) -> bool:
     return any(memory.fired.get((symbol, s), 0) for s in SC_FAMILY)
 
 
+def _far_strangle(ctx: MarketContext, p: PlaybookParams) -> TradeIntent | None:
+    """Naked far-OTM strangle on the nearest weekly, fs_sessions sessions before expiry."""
+    import math
+
+    from ai_automator.market_calendar import nse_calendar
+
+    if ctx.symbol not in p.fs_symbols or ctx.minutes_since_open < p.sc_entry_min:
+        return None
+    if ctx.expiry is None or ctx.dte is None or ctx.dte <= 0 or not ctx.atm_iv:
+        return None
+    if p.fs_min_iv is not None and ctx.atm_iv < p.fs_min_iv:
+        return None
+    today = ctx.now.date()
+    sessions_left = nse_calendar().sessions_in(
+        today + timedelta(days=1), ctx.expiry + timedelta(days=1)
+    )
+    if sessions_left != p.fs_sessions:
+        return None
+    em = ctx.spot * ctx.atm_iv / 100.0 * math.sqrt(ctx.dte / 365.0)
+    step = ctx.strike_step
+    call_k = math.ceil((ctx.spot + p.fs_em_mult * em) / step) * step
+    put_k = math.floor((ctx.spot - p.fs_em_mult * em) / step) * step
+    return TradeIntent(
+        strategy="FAR_STRANGLE",
+        underlying=ctx.symbol,
+        direction=NEUTRAL,
+        structure="short_strangle",
+        spot=ctx.spot,
+        atr=ctx.d_atr,
+        short_call=call_k,
+        short_put=put_k,
+        premium_stop_mult=p.fs_stop_mult,
+        holding="swing",
+        exit_days_before_expiry=0,
+        max_hold_days=10,
+        lots_cap=p.fs_max_lots,
+        reason=(
+            f"NAKED far-OTM strangle, IV {ctx.atm_iv:.1f}, {sessions_left} sessions to expiry, "
+            f"shorts {p.fs_em_mult:.1f}x expected move ({em:.0f}) out, stop at "
+            f"{p.fs_stop_mult:g}x credit loss"
+        ),
+    )
+
+
 def _vrp_ok(ctx: MarketContext, iv: float | None, p: PlaybookParams) -> bool:
     if p.vrp_min_ratio is None or iv is None or not ctx.hv20:
         return True
@@ -657,12 +722,7 @@ def _swing_trend_lb(ctx: MarketContext, p: PlaybookParams, name: str) -> TradeIn
         direction = BULL
         stop = ctx.spot - p.st_stop_datr * ctx.d_atr
         target = None if p.st_target_r is None else ctx.spot + p.st_target_r * (ctx.spot - stop)
-    elif (
-        not p.st_long_only
-        and ctx.spot < lo - brk
-        and ctx.d_trend <= -min_dt
-        and ctx.h1_trend < 0
-    ):
+    elif not p.st_long_only and ctx.spot < lo - brk and ctx.d_trend <= -min_dt and ctx.h1_trend < 0:
         if gate and ctx.regime != "TREND_DOWN":
             return None
         direction = BEAR
@@ -1097,6 +1157,7 @@ STRATEGIES = {
     "RS_MOMENTUM": _rs_momentum,
     "MANAGED_CONDOR": _managed_condor,
     "CALENDAR": _calendar,
+    "FAR_STRANGLE": _far_strangle,
 }
 
 INTRADAY = {
@@ -1129,6 +1190,7 @@ ONE_SHOT_PER_DAY = {
     "CRASH_PUT",
     "MANAGED_CONDOR",
     "CALENDAR",
+    "FAR_STRANGLE",
 }
 
 

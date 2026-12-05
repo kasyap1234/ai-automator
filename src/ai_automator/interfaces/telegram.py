@@ -215,10 +215,18 @@ def format_strategy_advisory(advisory: StrategyAdvisory) -> str:
         qty = legs_quantity(advisory.legs, advisory.approved_lots)
         if cash is not None and cash < 0 and qty > 0:
             max_loss = abs(cash) * qty  # a debit structure can lose at most what was paid
-        lines.append(
-            f"*Max loss:* `INR {max_loss:,.0f}` (worst case at expiry) | "
-            f"Margin: `INR {advisory.estimated_margin_inr:,.0f}` | RR: `{rr_txt}`"
-        )
+        naked = next((f for f in advisory.risk_flags if f.startswith("NAKED")), None)
+        if naked:
+            lines.append(
+                f"⚠️ *Max loss: NOT CAPPED (naked).* Loss at the stop `INR {max_loss:,.0f}` | "
+                f"Margin: `INR {advisory.estimated_margin_inr:,.0f}` | RR: `{rr_txt}`"
+            )
+            lines.append("⚠️ " + md_escape(naked.removeprefix("NAKED: ")[:220]))
+        else:
+            lines.append(
+                f"*Max loss:* `INR {max_loss:,.0f}` (worst case at expiry) | "
+                f"Margin: `INR {advisory.estimated_margin_inr:,.0f}` | RR: `{rr_txt}`"
+            )
         if advisory.legs:
             lines.extend(_orders_block(advisory))
         elif advisory.legs_summary:

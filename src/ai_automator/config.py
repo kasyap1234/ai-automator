@@ -136,6 +136,14 @@ class RiskConfig(BaseModel):
     # Portfolio crash cap: summed worst-case loss of every open structure plus the new one if
     # the market gaps through all strikes on one side, as % of capital (0 = off)
     max_crash_loss_pct: float = Field(default=0.0, ge=0.0, le=100.0)
+    # Gap used by the crash stress for structures with uncovered short legs (a naked strangle
+    # has no "beyond every strike" floor): loss if spot gaps this far past the outermost strike
+    crash_gap_pct: float = Field(default=10.0, gt=0.0, le=50.0)
+    # Strategies allowed to open undefined-risk (naked short) plans. Sized on the plan's
+    # premium-stop loss and capped by the plan's lots_cap; exempt from max_crash_loss_pct
+    # (their 10% gap loss is shown on the alert instead) and left out of the crash book that
+    # other entries are checked against. Empty = no naked trades (the default).
+    naked_strategies: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _validate_windows(self) -> RiskConfig:

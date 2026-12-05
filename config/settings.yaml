@@ -79,6 +79,12 @@ risk:
   # With MONTHLY_PUT on (fixed pricing): Jul24-Nov26 max DD 14.8 -> 13.3%, worst day
   # -24.3k -> -18.3k, return 28.8 -> 27.6%/yr; 2010-24 unchanged. 0 = off.
   max_crash_loss_pct: 20.0
+  # Undefined-risk (naked) plans are allowed only for these strategies (user decision
+  # 2026-12-05, docs/strategy-review-round3-2026-12-05.md). Sized on the premium-stop loss,
+  # capped at the playbook's fs_max_lots (1), exempt from the crash cap above; the alert shows
+  # the loss on a crash_gap_pct gap past a short strike instead.
+  naked_strategies: ["FAR_STRANGLE"]
+  crash_gap_pct: 10.0
   # Positional (NRML) entries only at the 15:15 decision slot, the time the daily backtest
   # decides (on the bhavcopy close). The playbook's own minimum (sc/st_entry_min = 14:45) used
   # to allow 14:45 and 15:00 as well. End 15:20 bounds the decision time (a 15:15 cycle is
@@ -136,7 +142,10 @@ runtime:
   # pricing: only SWING_CREDIT shows an edge. MONTHLY_CONDOR and MONTHLY_PUT had none,
   # PANIC_PUT's edge came mostly from 09:15 open-print take-profits, SWING_TREND's profit
   # came from a handful of trades. Re-add any of them only with forward evidence.
-  rules_strategies: ["SWING_CREDIT"]
+  # FAR_STRANGLE (2026-12-05, user decision): naked far-OTM weekly NIFTY strangle, NIFTY only,
+  # 1 lot. Engine backtest with live parity, SWING_CREDIT + FAR_STRANGLE vs SWING_CREDIT alone:
+  # 2020-Jul24 12.2 vs 11.5 %/yr, Jul24-Nov26 10.7 vs 6.8 %/yr (max DD 3.8 vs 3.4%).
+  rules_strategies: ["SWING_CREDIT", "FAR_STRANGLE"]
   # Save candles + option chains for rules_symbols every 5 min during market hours into
   # <recordings_dir>/live/<date>/ for later re-tests.
   record_sessions: true

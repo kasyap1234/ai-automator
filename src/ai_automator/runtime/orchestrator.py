@@ -546,7 +546,7 @@ class TradingEngineOrchestrator:
             TradeAction.CREDIT_SPREAD,
             TradeAction.IRON_CONDOR,
             TradeAction.IRON_FLY,
-        }:
+        } and getattr(plan, "naked_risk_per_unit", None) is None:
             return None
         credit = 0.0
         for leg in plan.legs:
@@ -604,6 +604,14 @@ class TradingEngineOrchestrator:
 
     @staticmethod
     def _exit_plan_text(intent) -> str:
+        if intent.structure == "short_strangle":
+            return (
+                f"NAKED: right after entry place a stop-loss buy order on each leg at the broker, "
+                f"at about {1 + (intent.premium_stop_mult or 0):g}x that leg's sale price (this "
+                f"alert's stop is checked every few minutes, too slow for a gap). Exit when cost "
+                f"to close reaches {1 + (intent.premium_stop_mult or 0):g}x the credit; otherwise "
+                f"flatten at the open on expiry day."
+            )
         if intent.holding == "swing" and intent.premium_target_pct is not None:
             when = (
                 "at the open on expiry day"
@@ -659,7 +667,7 @@ class TradingEngineOrchestrator:
             counter_argument=(
                 "All 4 checks passed (event, MTF trend, OI wall room, repeat failure)"
             ),
-            risk_flags=[w for w in verdict.warnings if w.startswith("MIN_LOT")],
+            risk_flags=[w for w in verdict.warnings if w.startswith(("MIN_LOT", "NAKED"))],
             final_decision_rationale=f"Rules playbook {it.strategy}",
             product=product,
             strategy=it.strategy,

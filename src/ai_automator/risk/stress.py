@@ -12,7 +12,13 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from ai_automator.execution_models import ActivePosition, OptionType, OrderSide, TradePlan
+from ai_automator.execution_models import (
+    ActivePosition,
+    OptionType,
+    OrderSide,
+    PositionLeg,
+    TradePlan,
+)
 
 
 @dataclass(frozen=True)
@@ -36,8 +42,12 @@ def _payoff(legs: Iterable[StressLeg], spot: float) -> float:
     return total
 
 
-def side_losses(legs: list[StressLeg]) -> tuple[float, float]:
-    """(loss if spot collapses, loss if spot explodes) in INR, at expiry, >= 0."""
+def side_losses(legs: list[StressLeg], gap_pct: float = 10.0) -> tuple[float, float]:
+    """(loss if spot collapses, loss if spot explodes) in INR, at expiry, >= 0.
+
+    Spot is put ``gap_pct`` beyond the lowest (highest) strike. A defined-risk structure's
+    payoff is flat beyond its strikes, so this equals its max loss on that side; uncovered
+    short legs (a naked strangle) lose what a gap of that size past their strike costs."""
     if not legs:
         return 0.0, 0.0
     paid = sum(
@@ -45,9 +55,21 @@ def side_losses(legs: list[StressLeg]) -> tuple[float, float]:
         for leg in legs
     )
     top = max(leg.strike for leg in legs)
-    down = paid - _payoff(legs, 0.0)
-    up = paid - _payoff(legs, 2.0 * top)
+    bottom = min(leg.strike for leg in legs)
+    down = paid - _payoff(legs, bottom * (1 - gap_pct / 100.0))
+    up = paid - _payoff(legs, top * (1 + gap_pct / 100.0))
     return max(0.0, down), max(0.0, up)
+
+
+def has_uncovered_short(legs: Iterable[PositionLeg | StressLeg]) -> bool:
+    """True when calls or puts are net short (an undefined-risk, naked structure)."""
+    net = {OptionType.CE: 0, OptionType.PE: 0}
+    for leg in legs:
+        units = getattr(leg, "units", None)
+        if units is None:
+            units = leg.lot_size * leg.lots * leg.ratio
+        net[leg.option_type] += units if leg.side == OrderSide.BUY else -units
+    return any(v < 0 for v in net.values())
 
 
 def position_stress_legs(pos: ActivePosition) -> list[StressLeg]:
@@ -82,12 +104,19 @@ def plan_stress_legs(plan: TradePlan, lots: int) -> list[StressLeg]:
     return out
 
 
-def book_side_losses(positions: Iterable[ActivePosition]) -> tuple[float, float]:
+def book_side_losses(
+    positions: Iterable[ActivePosition], skip_naked: bool = True
+) -> tuple[float, float]:
     """Summed crash losses of every open position (positions without legs count as their
-    max-loss cap on the side their direction loses on, both sides when neutral)."""
+    max-loss cap on the side their direction loses on, both sides when neutral).
+
+    Naked positions (risk.naked_strategies) are left out by default: they are exempt from the
+    cap by design, and counting them would block every defined-risk entry while one is open."""
     down = up = 0.0
     for pos in positions:
         if pos.status != "OPEN":
+            continue
+        if skip_naked and pos.legs and has_uncovered_short(pos.legs):
             continue
         if pos.legs:
             d, u = side_losses(position_stress_legs(pos))
