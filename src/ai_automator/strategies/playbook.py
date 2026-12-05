@@ -21,7 +21,7 @@ from typing import Literal
 from ai_automator.execution_models import PositionDirection
 from ai_automator.strategies.features import MarketContext
 
-Structure = Literal["debit_spread", "credit_spread", "iron_condor", "buy_option"]
+Structure = Literal["debit_spread", "credit_spread", "iron_condor", "buy_option", "calendar"]
 
 BULL = PositionDirection.BULLISH
 BEAR = PositionDirection.BEARISH
@@ -44,6 +44,11 @@ POSITIONAL_DIRECTIONAL = set(TREND_LOOKBACKS)
 OI_WALL_CHECKED = frozenset({"TREND_ORB", "TREND_PULLBACK"})
 # crash continuation put spread: its own directional book beside SWING_TREND
 CRASH_BOOK = {"CRASH_PUT": "directional_c"}
+# community-style sleeves (2026-12-05 research): their own books beside SWING_CREDIT
+COMMUNITY_BOOKS = {"MANAGED_CONDOR": "premium_g", "CALENDAR": "vega"}
+# Backtest-only: the live advisory tracker assumes one expiry per trade and judges premium
+# targets/stops on credits only, so these cannot be alerted or shadow-scored yet.
+BACKTEST_ONLY = frozenset({"CALENDAR"})
 
 
 def book_of(strategy: str) -> str:
@@ -55,6 +60,8 @@ def book_of(strategy: str) -> str:
         return REGIME_PREMIUM_BOOKS[strategy]
     if strategy in CRASH_BOOK:
         return CRASH_BOOK[strategy]
+    if strategy in COMMUNITY_BOOKS:
+        return COMMUNITY_BOOKS[strategy]
     if strategy in POSITIONAL_DIRECTIONAL:
         lb = TREND_LOOKBACKS[strategy]
         return "directional" if lb == 20 else f"directional{lb}"
@@ -85,6 +92,12 @@ class TradeIntent:
     max_hold_days: int = 5
     trail_atr: float | None = None  # swing: ratchet the close-judged stop this far behind spot
     min_expiry_dte: int = 0  # pick the first expiry at least this many days out (longer holds)
+    # calendar: the bought (far) leg is the first expiry at least this many days out; the sold
+    # leg is the min_expiry_dte expiry, at the same strike (short_call or short_put)
+    long_expiry_dte: int = 0
+    # debit structures: close at +take x debit or -stop x debit (bid/ask liquidation value)
+    debit_take_pct: float | None = None
+    debit_stop_pct: float | None = None
 
     @property
     def book(self) -> str:
@@ -217,6 +230,30 @@ class PlaybookParams:
     # Passed 2010-19 + 2020-26 (see docs/strategy-review-2026-11-30.md); off until enabled.
     tp_dte: tuple[int, int] = (25, 45)
     tp_em_mult: float = 1.0
+    # MANAGED_CONDOR: the TradingQnA / tastytrade routine (2026-12-05 research). Iron condor
+    # ~1 expected move out (about 16 delta) on the monthly expiry 35-60 days out, every
+    # regime; take 50% of the credit, close at a loss of 2x the credit, out at 21 DTE.
+    mg_dte: tuple[int, int] = (35, 60)
+    mg_em_mult: float = 1.0
+    mg_exit_dte: int = 21
+    mg_take_pct: float = 0.5
+    mg_stop_mult: float = 2.0
+    mg_spot_stop: bool = False  # also stop when spot closes through a short strike
+    mg_put_only: bool = False  # bull put spread instead of the condor
+    mg_monthly_only: bool = True  # monthly expiries only (the liquid far-dated contracts)
+    # CALENDAR: sell the ATM option of the monthly 21-40 days out, buy the same strike on the
+    # first monthly at least 21 days later. Long vega: the one common option trade that
+    # should earn when short premium loses. Out 7 days before the sold expiry.
+    cal_short_dte: tuple[int, int] = (21, 40)
+    cal_gap_days: int = 21
+    cal_monthly_only: bool = True
+    cal_min_iv: float | None = None
+    cal_max_iv: float | None = None  # community: calendars when IV is low
+    cal_take_pct: float = 0.25
+    cal_stop_pct: float = 0.4
+    cal_stop_em: float | None = None  # spot stop at strike +/- this many sold-expiry EMs
+    cal_exit_dte: int = 7
+    cal_max_hold_days: int = 30
     # CRASH_PUT (HIGH_VOL, below SMA50, fresh 20d closing low, red day): bear put debit spread.
     # Rejected: lost in 7 of 10 years 2010-19 (PF 0.24) - Indian selloffs bounce. Kept off.
     cp_stop_datr: float = 1.0
@@ -232,6 +269,8 @@ class PlaybookParams:
         ("PANIC_PUT", 1.0),
         ("MONTHLY_PUT", 0.52),
         ("CRASH_PUT", 0.25),
+        ("MANAGED_CONDOR", 0.52),
+        ("CALENDAR", 1.0),  # sized on the whole debit; the debit stop loses ~0.4 of it
         ("TREND_ORB", 0.36),
         ("TREND_PULLBACK", 0.36),
         ("RANGE_FADE", 0.36),
@@ -895,6 +934,95 @@ def _rs_momentum(ctx: MarketContext, p: PlaybookParams) -> TradeIntent | None:
     )
 
 
+def _monthlies(ctx: MarketContext) -> tuple:
+    """Monthly expiries: the last listed expiry of each calendar month."""
+    last: dict[tuple[int, int], object] = {}
+    for e in ctx.expiries:
+        last[(e.year, e.month)] = e
+    return tuple(sorted(last.values()))
+
+
+def _first_with_dte(ctx: MarketContext, exps, lo: int, hi: int):
+    today = ctx.now.date()
+    return next((e for e in exps if lo <= (e - today).days <= hi), None)
+
+
+def _managed_condor(ctx: MarketContext, p: PlaybookParams) -> TradeIntent | None:
+    lo, hi = p.mg_dte
+    if p.mg_monthly_only:
+        exp = _first_with_dte(ctx, _monthlies(ctx), lo, hi)
+        if exp is None:
+            return None
+        lo = hi = (exp - ctx.now.date()).days
+    it = _regime_credit(
+        "MANAGED_CONDOR",
+        ctx,
+        replace(p, rp_term_iv=True),  # strikes off the traded expiry's IV, not the front week
+        BULL if p.mg_put_only else NEUTRAL,
+        (lo, hi),
+        p.mg_em_mult,
+        p.mg_exit_dte,
+        "Managed 45-DTE " + ("put spread" if p.mg_put_only else "iron condor"),
+    )
+    if it is None:
+        return None
+    return replace(
+        it,
+        premium_target_pct=p.mg_take_pct,
+        premium_stop_mult=p.mg_stop_mult,
+        stop_low=it.stop_low if p.mg_spot_stop else None,
+        stop_high=it.stop_high if p.mg_spot_stop else None,
+        max_hold_days=60,
+    )
+
+
+def _calendar(ctx: MarketContext, p: PlaybookParams) -> TradeIntent | None:
+    import math
+
+    if ctx.minutes_since_open < p.sc_entry_min or not ctx.atm_iv:
+        return None
+    today = ctx.now.date()
+    exps = _monthlies(ctx) if p.cal_monthly_only else ctx.expiries
+    short = _first_with_dte(ctx, exps, *p.cal_short_dte)
+    if short is None:
+        return None
+    far = next((e for e in exps if (e - short).days >= p.cal_gap_days), None)
+    if far is None:
+        return None
+    iv = ctx.iv_for(short) or ctx.atm_iv
+    if (p.cal_min_iv is not None and iv < p.cal_min_iv) or (
+        p.cal_max_iv is not None and iv > p.cal_max_iv
+    ):
+        return None
+    sdte = (short - today).days
+    step = ctx.strike_step
+    k = round(ctx.spot / step) * step
+    call = k >= ctx.spot  # the out-of-the-money side of the ATM strike (tighter quotes)
+    em = ctx.spot * iv / 100.0 * math.sqrt(sdte / 365.0)
+    band = p.cal_stop_em * em if p.cal_stop_em is not None else None
+    return TradeIntent(
+        strategy="CALENDAR",
+        underlying=ctx.symbol,
+        direction=NEUTRAL,
+        structure="calendar",
+        spot=ctx.spot,
+        atr=ctx.d_atr,
+        stop_low=k - band if band is not None else None,
+        stop_high=k + band if band is not None else None,
+        short_call=k if call else None,
+        short_put=None if call else k,
+        debit_take_pct=p.cal_take_pct,
+        debit_stop_pct=p.cal_stop_pct,
+        holding="swing",
+        exit_days_before_expiry=p.cal_exit_dte,
+        max_hold_days=p.cal_max_hold_days,
+        min_expiry_dte=sdte,
+        long_expiry_dte=(far - today).days,
+        reason=f"ATM {'call' if call else 'put'} calendar {k:.0f}: sell {short}, buy {far}; "
+        f"IV {iv:.1f}, EM {em:.0f}",
+    )
+
+
 STRATEGIES = {
     "TREND_ORB": _trend_orb,
     "TREND_PULLBACK": _trend_pullback,
@@ -912,6 +1040,8 @@ STRATEGIES = {
     "GAP_FADE": _gap_fade,
     "SWING_REVERSION": _swing_reversion,
     "RS_MOMENTUM": _rs_momentum,
+    "MANAGED_CONDOR": _managed_condor,
+    "CALENDAR": _calendar,
 }
 
 INTRADAY = {
@@ -940,6 +1070,8 @@ ONE_SHOT_PER_DAY = {
     "BEAR_CALL",
     "MONTHLY_PUT",
     "CRASH_PUT",
+    "MANAGED_CONDOR",
+    "CALENDAR",
 }
 
 

@@ -201,11 +201,14 @@ class ShadowBookConfig(BaseModel):
     def _known(self) -> ShadowBookConfig:
         from dataclasses import fields
 
-        from ai_automator.strategies.playbook import STRATEGIES, PlaybookParams
+        from ai_automator.strategies.playbook import BACKTEST_ONLY, STRATEGIES, PlaybookParams
 
         unknown = [s for s in self.strategies if s not in STRATEGIES]
         if unknown:
             raise ValueError(f"shadow book {self.name}: unknown strategies {unknown}")
+        offline = [s for s in self.strategies if s in BACKTEST_ONLY]
+        if offline:
+            raise ValueError(f"shadow book {self.name}: {offline} are backtest-only")
         from ai_automator.backtest.engine import INDEX_SYMBOLS
 
         if self.symbols is not None:
@@ -243,6 +246,15 @@ class RuntimeConfig(BaseModel):
     # live entry and exit rules, never alerting. One SQLite file per book in shadow_dir.
     shadow_books: list[ShadowBookConfig] = Field(default_factory=list)
     shadow_dir: str = "data/shadow"
+
+    @model_validator(mode="after")
+    def _no_backtest_only_live(self) -> RuntimeConfig:
+        from ai_automator.strategies.playbook import BACKTEST_ONLY
+
+        offline = [s for s in self.rules_strategies or [] if s in BACKTEST_ONLY]
+        if offline:
+            raise ValueError(f"rules_strategies {offline} are backtest-only")
+        return self
 
     @model_validator(mode="after")
     def _unique_shadow_names(self) -> RuntimeConfig:

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -239,6 +239,10 @@ class EngineConfig:
     # stops, time exits and the expiry-day flatten at the open are unchanged. Live still takes
     # profit intraday on real bid/ask.
     open_premium_targets: bool = False
+    # Premium STOPs (credit and debit) at the 09:15 snapshot, i.e. on each option's single
+    # bhavcopy OPEN print. On by default (pessimistic for liquid weeklies); thin far-month legs
+    # (calendars, 45-DTE condors) print odd opens that fire and fill stops no live quote would.
+    open_premium_stops: bool = True
 
 
 @dataclass
@@ -288,7 +292,8 @@ class _Open:
 
     @property
     def expiry(self) -> date:
-        return self.pos.legs[0].expiry
+        """The nearest leg expiry (a calendar's sold leg) drives the time exits."""
+        return min(leg.expiry for leg in self.pos.legs)
 
 
 def _fill(q: tuple[float, float, float], side: OrderSide, ticks: int) -> float:
@@ -377,11 +382,11 @@ def build_plan_from_intent(
     )
     atm = round(spot / step) * step
 
-    def leg(row: pd.Series, side: OrderSide, ot: OptionType) -> TradeLeg:
+    def leg(row: pd.Series, side: OrderSide, ot: OptionType, on: object = None) -> TradeLeg:
         return TradeLeg(
             symbol=str(row["contract_symbol"]),
             underlying=intent.underlying,
-            expiry=date.fromisoformat(str(exp)[:10]),
+            expiry=date.fromisoformat(str(exp if on is None else on)[:10]),
             strike=float(row["strike"]),
             option_type=ot,
             side=side,
@@ -393,6 +398,7 @@ def build_plan_from_intent(
         )
 
     legs: list[TradeLeg] = []
+    est_reward: float | None = None
     if intent.structure == "debit_spread":
         if intent.direction == PositionDirection.BULLISH:
             b = _pick(ce, atm, +1)
@@ -428,9 +434,17 @@ def build_plan_from_intent(
         if not legs:
             return None
         action = TradeAction.IRON_CONDOR if len(legs) == 4 else TradeAction.CREDIT_SPREAD
+    elif intent.structure == "calendar":
+        cal = _calendar_legs(intent, chain, exps, exp, ce, pe, spot, today, leg)
+        if cal is None:
+            return None
+        legs, est_reward = cal
+        action = TradeAction.CALENDAR
     else:
         return None
-    if not _quotes_sane(legs, credit=intent.structure != "debit_spread"):
+    if intent.structure != "calendar" and not _quotes_sane(
+        legs, credit=intent.structure != "debit_spread"
+    ):
         return None
 
     is_index = intent.underlying in INDEX_SYMBOLS
@@ -448,13 +462,85 @@ def build_plan_from_intent(
         estimated_margin_per_lot_inr=45_000.0 if is_index else 60_000.0,
         position_size_scale=max(0.25, min(1.0, intent.size_scale)),
         thesis=f"{intent.strategy}: {intent.reason}",
+        estimated_reward_per_unit=est_reward,
     )
+
+
+def _calendar_legs(intent, chain, exps, exp, ce, pe, spot, today, leg):
+    """Sell ``exp`` and buy the first expiry >= ``intent.long_expiry_dte`` at the same strike.
+
+    Returns (legs, estimated reward per unit) or None. The reward is the calendar's value at
+    the sold expiry with spot pinned at the strike (the far leg priced at its own entry IV)
+    minus the debit: its best case, which the gate's R:R and charges checks need."""
+    from ai_automator.backtest.daily_market import bs_price, implied_vol
+
+    fars = [
+        e
+        for e in exps
+        if str(e) > str(exp)
+        and (date.fromisoformat(str(e)[:10]) - today).days >= intent.long_expiry_dte
+    ]
+    if not fars:
+        return None
+    far = fars[0]
+    call = intent.short_call is not None
+    k = intent.short_call if call else intent.short_put
+    if k is None:
+        return None
+    ot = OptionType.CE if call else OptionType.PE
+    near_rows = ce if call else pe
+    fsub = chain[(chain["expiry"] == far) & (chain["option_type"] == ot.value)]
+    far_rows = fsub[(fsub["bid"] > 0) & (fsub["ask"] > 0)].sort_values("strike")
+    common = sorted(set(near_rows["strike"]) & set(far_rows["strike"]), key=lambda x: abs(x - k))
+    if not common:
+        return None
+    strike = common[0]
+    n = near_rows[near_rows["strike"] == strike].iloc[0]
+    f = far_rows[far_rows["strike"] == strike].iloc[0]
+    if int(n["lot_size"]) != int(f["lot_size"]):
+        return None
+    sell = leg(n, OrderSide.SELL, ot)
+    buy = leg(f, OrderSide.BUY, ot, far)
+    debit = buy.reference_price - sell.reference_price
+    if debit <= 0 or debit >= buy.reference_price:  # no time value bought, or a bad print
+        return None
+    near_d = date.fromisoformat(str(exp)[:10])
+    far_d = date.fromisoformat(str(far)[:10])
+    iv = implied_vol(buy.reference_price, spot, strike, (far_d - today).days / 365.0, call)
+    if iv is None:
+        return None
+    pinned = bs_price(strike, strike, (far_d - near_d).days / 365.0, iv / 100.0, call)
+    return [buy, sell], max(0.0, round(pinned - debit, 2))
+
+
+def _relabelled_quote(
+    mkt: PlaybookMarket, symbol: str, snap: pd.Timestamp
+) -> tuple[float, float, float] | None:
+    """NSE moves the expiry date of listed contracts when the expiry weekday changes (BANKNIFTY
+    monthlies on 2025-01-01, Wed -> Thu; on 2025-08-01, Thu -> Tue: 2025-09-25 became
+    2025-09-30). The daily data then lists the held contract under the new date. Look for the
+    same strike and type within 5 days of the old expiry (weeklies are 7 days apart)."""
+    parts = symbol.split("|")
+    if len(parts) != 4:
+        return None
+    try:
+        old = date.fromisoformat(parts[1])
+    except ValueError:
+        return None
+    for dd in (1, -1, 2, -2, 3, -3, 4, -4, 5, -5):
+        moved = "|".join([parts[0], (old + timedelta(days=dd)).isoformat(), parts[2], parts[3]])
+        q = mkt.quote.get((moved, snap.value))
+        if q is not None:
+            return q
+    return None
 
 
 def _leg_quote(
     mkt: PlaybookMarket, o: _Open, symbol: str, snap: pd.Timestamp | None
 ) -> tuple[float, float, float] | None:
     q = mkt.quote.get((symbol, snap.value)) if snap is not None else None
+    if q is None and snap is not None:
+        q = _relabelled_quote(mkt, symbol, snap)
     if q is not None:
         o.last_q[symbol] = q
         return q
@@ -670,6 +756,18 @@ def _features(ctx: MarketContext, rr: float | None) -> dict:
     }
 
 
+def _calendar_quotes_sane(mkt: PlaybookMarket, o: _Open, now: pd.Timestamp) -> bool:
+    """A same-strike calendar's far leg must be worth more than its near leg."""
+    snap = mkt.snapshot_at_or_before(o.intent.underlying, now)
+    mids = []
+    for leg in sorted(o.pos.legs, key=lambda x: x.expiry):
+        q = _leg_quote(mkt, o, leg.symbol, snap)
+        if q is None:
+            return False
+        mids.append(q[2])
+    return all(a < b for a, b in zip(mids, mids[1:], strict=False))
+
+
 def _exit_reason(
     mkt: PlaybookMarket,
     o: _Open,
@@ -679,6 +777,7 @@ def _exit_reason(
     swing_check: time,
     cal: TradingCalendar | None = None,
     open_premium_targets: bool = True,
+    open_premium_stops: bool = True,
 ) -> str:
     cal = cal or nse_calendar()
     it = o.intent
@@ -696,7 +795,7 @@ def _exit_reason(
                 return "STOP"
             if o.target is not None and spot <= o.target:
                 return "TARGET"
-        if it.structure in {"iron_condor", "credit_spread"} and (
+        if it.structure in {"iron_condor", "credit_spread", "calendar"} and (
             (o.stop_low is not None and spot <= o.stop_low)
             or (o.stop_high is not None and spot >= o.stop_high)
         ):
@@ -707,18 +806,34 @@ def _exit_reason(
             o.stop_low = max(o.stop_low, spot - it.trail_atr)
         elif d == PositionDirection.BEARISH and o.stop_high is not None:
             o.stop_high = min(o.stop_high, spot + it.trail_atr)
-    if it.premium_target_pct is not None and o.net_entry < 0:
+    at_open = (now.hour, now.minute) == (9, 15)
+    judge_premium = open_premium_stops or not at_open
+    if judge_premium and it.structure == "calendar" and not _calendar_quotes_sane(mkt, o, now):
+        judge_premium = False  # sold leg priced at or above the bought leg: a bad print
+    if judge_premium and it.premium_target_pct is not None and o.net_entry < 0:
         snap = mkt.snapshot_at_or_before(it.underlying, now)
         val = _mark_cost_to_close(mkt, o, snap) if snap is not None else None
         if val is not None:
             credit = -o.net_entry
             pnl_unit = val + credit
-            at_open = (now.hour, now.minute) == (9, 15)
             if pnl_unit >= it.premium_target_pct * credit and (
                 open_premium_targets or not at_open
             ):
                 return "TARGET"
             if it.premium_stop_mult is not None and -pnl_unit >= it.premium_stop_mult * credit:
+                return "STOP"
+    take = getattr(it, "debit_take_pct", None)
+    stop = getattr(it, "debit_stop_pct", None)
+    if judge_premium and (take is not None or stop is not None) and o.net_entry > 0:
+        snap = mkt.snapshot_at_or_before(it.underlying, now)
+        val = _mark_cost_to_close(mkt, o, snap) if snap is not None else None
+        if val is not None:
+            debit = o.net_entry
+            pnl_unit = val - debit
+            can_take = open_premium_targets or (now.hour, now.minute) != (9, 15)
+            if take is not None and pnl_unit >= take * debit and can_take:
+                return "TARGET"
+            if stop is not None and -pnl_unit >= stop * debit:
                 return "STOP"
     if it.holding == "intraday":
         return "EOD" if t >= squareoff else ""
@@ -869,7 +984,15 @@ def run_playbook_backtest(
                 spot = float(bars["close"].iloc[-1])
                 _leg_quote(mkt, o, o.pos.legs[0].symbol, mkt.snapshot_at_or_before(sym, now))
                 reason = _exit_reason(
-                    mkt, o, spot, now, squareoff, swing_check, cal, cfg.open_premium_targets
+                    mkt,
+                    o,
+                    spot,
+                    now,
+                    squareoff,
+                    swing_check,
+                    cal,
+                    cfg.open_premium_targets,
+                    cfg.open_premium_stops,
                 )
                 d = o.intent.direction
                 if (
