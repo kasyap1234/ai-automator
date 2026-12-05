@@ -83,10 +83,15 @@ On start the bot sends **"Advisory daemon online"**. Then on weekdays:
   they lost in 2010-19 and 2020-26), and the risk gate caps what all open structures plus the
   new one would lose together in a one-way gap (`risk.max_crash_loss_pct`). See
   `docs/strategy-review-2026-11-30.md`.
-- 09:10 to 15:35 IST: candles + option chains for `rules_symbols` are saved every 5 minutes to
-  `data/recordings/live/<date>/` (`runtime.record_sessions`), to re-test intraday ideas later.
-- 09:15 to 15:30 IST: exit alerts for tracked advisories (stop, target, premium target/stop,
-  positional time exits, 15:10 intraday squareoff), checked every 30 s.
+- 09:10 to 5 minutes after the F&O close (15:35; from 2026-12-07 15:50 IST): candles + option
+  chains for `rules_symbols` are saved every 5 minutes to `data/recordings/live/<date>/`
+  (`runtime.record_sessions`), to re-test intraday ideas later.
+- 09:15 to the F&O close (15:30; from 2026-12-07 15:45 IST, `market_calendar.fo_close_time`):
+  exit alerts for tracked advisories (stop, target, premium target/stop, positional time
+  exits, 15:10 intraday squareoff), checked every 30 s.
+- NSE's cash closing auction (15:15-15:30; from 2026-12-07 15:30-15:40) freezes index values
+  while options keep trading: spot stops see the last pre-auction value, then the auction
+  close (the official close the backtest uses); premium exits stay live throughout.
   Exit alerts include the estimated rupee P&L from live leg bid/ask (also saved as
   `est_pnl_inr` in `data/state.db`); "Spot R" only measures the spot move against the stop.
 

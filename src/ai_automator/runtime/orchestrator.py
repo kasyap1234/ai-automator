@@ -34,6 +34,7 @@ from ai_automator.interfaces.telegram import (
     legs_quantity,
     net_delta_per_unit,
 )
+from ai_automator.market_calendar import fo_close_time
 from ai_automator.risk.gate import RiskGate
 from ai_automator.risk.levels import enforce_plan_levels
 from ai_automator.risk.state_store import RiskStateStore
@@ -424,7 +425,7 @@ class TradingEngineOrchestrator:
         """Without today's 5m bars (Upstox intraday endpoint down) spot stops would switch
         off silently. During the session fall back to the index LTP quote, and tell the
         trader once a day per index when even that fails."""
-        if not (time(9, 15) <= now_ist.time() <= time(15, 30)):
+        if not (time(9, 15) <= now_ist.time() <= fo_close_time(now_ist.date())):
             return
         need = {
             a.underlying

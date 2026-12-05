@@ -18,7 +18,12 @@ from ai_automator.config import AppConfig
 from ai_automator.data.provider import IST, MarketDataProvider
 from ai_automator.data.recorder import SessionRecorder
 from ai_automator.interfaces.telegram import TelegramNotifier
-from ai_automator.market_calendar import load_cache, nse_calendar, refresh_from_upstox
+from ai_automator.market_calendar import (
+    fo_close_time,
+    load_cache,
+    nse_calendar,
+    refresh_from_upstox,
+)
 from ai_automator.models import (
     MarketBreadth,
     OptionChainSnapshot,
@@ -158,12 +163,20 @@ def build_sample_smoke_recording(target_dir: Path | str) -> tuple[Path, datetime
     return session_dir, as_of
 
 
+def recording_window_end(d: date) -> time:
+    """End of the data capture window: 5 minutes after the F&O close (15:35, from
+    2026-12-07 15:50), so the closing option quotes are recorded."""
+    close = datetime.combine(d, fo_close_time(d))
+    return (close + timedelta(minutes=5)).time()
+
+
 def is_market_recording_window(now_ist: datetime) -> bool:
-    """Return True during the NSE session data capture window (09:10-15:35 IST)."""
+    """Return True during the NSE session data capture window (09:10 to 5 min after the
+    F&O close, IST)."""
     if not nse_calendar().is_session(now_ist.date()):
         return False
     t = now_ist.timetz().replace(tzinfo=None)
-    return time(9, 10) <= t <= time(15, 35)
+    return time(9, 10) <= t <= recording_window_end(now_ist.date())
 
 
 class LiveSessionRecorderLoop:
@@ -197,7 +210,8 @@ class LiveSessionRecorderLoop:
             day = ts.date()
             if self._dated_recorder is None or self._active_date != day:
                 self._active_date = day
-                # part files are merged at the first idle tick after 15:35, never in-session
+                # part files are merged at the first idle tick after the recording window,
+                # never in-session
                 self._dated_recorder = SessionRecorder(
                     self.recordings_root / day.strftime("%Y-%m-%d"), chain_parts=True
                 )
@@ -295,7 +309,8 @@ class LiveSessionRecorderLoop:
             if market_hours_only and not is_market_recording_window(now_ist):
                 if not logged_outside_window:
                     logger.info(
-                        "Outside NSE recording window (Mon-Fri 09:10-15:35 IST); idling."
+                        "Outside NSE recording window (sessions 09:10-%s IST); idling.",
+                        recording_window_end(now_ist.date()).strftime("%H:%M"),
                     )
                     logged_outside_window = True
                     self.consolidate_recordings()
@@ -398,12 +413,13 @@ class LiveTradingDaemon:
 
     @staticmethod
     def _in_alert_window(now_ist: datetime) -> bool:
-        """Exit alerts only while NSE is open: off-hours prices are stale and positional
-        time exits must fire at the open / 15:00, not at midnight or on a weekend."""
+        """Exit alerts only while NSE F&O is open (until 15:30, from 2026-12-07 15:45):
+        off-hours prices are stale and positional time exits must fire at the open / 15:00,
+        not at midnight or on a weekend."""
         if not nse_calendar().is_session(now_ist.date()):
             return False
         t = now_ist.timetz().replace(tzinfo=None)
-        return time(9, 15) <= t <= time(15, 30)
+        return time(9, 15) <= t <= fo_close_time(now_ist.date())
 
     async def _poll_telegram_once(self) -> None:
         if self.telegram is None or not self.config.telegram.enabled:

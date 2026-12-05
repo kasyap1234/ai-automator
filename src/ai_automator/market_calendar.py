@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -127,6 +127,20 @@ _CALENDAR = TradingCalendar()
 
 def nse_calendar() -> TradingCalendar:
     return _CALENDAR
+
+
+# NSE closing-session timings. Until 2026-12-04 the cash-market closing auction ran
+# 15:15-15:30 and F&O closed at 15:30. From 2026-12-07 (NSE circulars of 2026-11-06, after
+# SEBI's 2026-10-15 review) the auction runs 15:30-15:40 and non-expiring index F&O trades
+# until 15:45; index contracts expiring that day still stop at 15:30. Index values stay
+# constant during the auction (no continuous trading in the constituents) while options keep
+# trading, so near the close option quotes are live but the index is not.
+FO_CLOSE_EXTENSION_START = date(2026, 12, 7)
+
+
+def fo_close_time(d: date) -> time:
+    """Last trading minute of non-expiring index F&O contracts on session date ``d``."""
+    return time(15, 45) if d >= FO_CLOSE_EXTENSION_START else time(15, 30)
 
 
 def load_cache(path: str | Path) -> None:
