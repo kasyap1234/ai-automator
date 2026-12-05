@@ -179,6 +179,15 @@ runtime:
     # backtest lost (-8.5%/yr, 60% win vs NIFTY 86%); this book (and its recorded chains)
     # checks with real bid/ask whether that is real or BSE end-of-day data quality.
     - {name: SC_SENSEX, strategies: [SWING_CREDIT], symbols: [SENSEX]}
+    # Added 2026-12-05 (docs/shadow-books.md):
+    # live FAR_STRANGLE on SENSEX (Thursday expiry): the far-OTM overpricing found on NIFTY;
+    # SENSEX bhavcopy prints are too poor to backtest it, so only live quotes can tell
+    - {name: FS_SENSEX, strategies: [FAR_STRANGLE], symbols: [SENSEX], params: {fs_symbols: [SENSEX]}}
+    # live SWING_CREDIT on FINNIFTY (monthly): weak pass in round 3 only with a 2.5% leg spread
+    # cap (live: 1.5%), so this book uses 2.5%
+    - {name: SC_FINNIFTY, strategies: [SWING_CREDIT], symbols: [FINNIFTY], max_spread_pct: 2.5}
+    # The NIFTY expiry-day 09:20 straddle (EXPIRY_STRADDLE) needs per-leg stops, so it is not a
+    # book here: `ai-automator shadow-report` scores it from data/recordings/live/.
 
 telegram:
   enabled: true  # sends nothing until TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID are set

@@ -651,7 +651,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "shadow-report":
         from ai_automator.runtime.shadow import shadow_report
 
-        print(shadow_report(args.dir or load_config(args.config).runtime.shadow_dir))
+        cfg = load_config(args.config)
+        print(
+            shadow_report(
+                args.dir or cfg.runtime.shadow_dir,
+                Path(cfg.storage.recordings_dir) / "live",
+            )
+        )
         return 0
     return 1
 

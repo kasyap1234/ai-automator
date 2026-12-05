@@ -131,3 +131,48 @@ For each expiry day it compares the strangle 0.5EM SL50 and straddle SL30 picks:
 - gap of 5% or more: drop it.
 
 Recorded stops use 5-minute snapshots, so they miss short spikes that the day high catches.
+
+## 1-minute re-test on real option prints (2026-12-05): fail
+
+The user's Upstox token serves 1-minute candles for expired NIFTY weekly options from Oct 2024
+(114 expiries; trade prints, no bid/ask) and for the NIFTY index from Jan 2022. All 113 expiry
+days with data (Oct 2024 to Dec 2026) were downloaded, covering strikes within 400 points of the
+09:15 index price.
+
+Pre-registered before any result:
+- the two checked variants (strangle 0.5EM SL50, straddle SL30);
+- entry at the close of the 09:20 candle as primary, with 09:15 and 09:30 for comparison;
+- per-leg stop on the first later candle whose high crosses entry x (1+SL), filled at the worse
+  of the level and that candle's open, plus slip;
+- otherwise buy back at the 15:20 close;
+- 0.4% half-spread, INR 20/order;
+- develop Oct24-Oct25, confirm Nov25-Dec26.
+
+INR per lot per year, base fills (2% entry haircut / 5% stop slip in brackets):
+
+| Variant, entry | Dev Oct24-Oct25 | Confirm Nov25-Dec26 |
+|---|---|---|
+| Strangle 0.5EM SL50, 09:20 (primary) | +25.0k (+16.5k) | +1.8k (-7.8k) |
+| Strangle, 09:15 | +30.4k (+21.6k) | +21.8k (+12.0k) |
+| Straddle SL30, 09:20 | +31.5k (+14.0k) | +25.5k (+3.6k) |
+| Straddle, 09:15 | +37.8k (+19.2k) | +16.7k (-6.2k) |
+| Bhavcopy open-print backtest, strangle (same days) | +37.3k | +58.0k |
+| Bhavcopy open-print backtest, straddle (same days) | +4.5k | +70.0k |
+
+Entry-minute sweep, 09:15 to 09:30:
+- **Strangle:** positive at every minute in the development year. In the confirmation year it
+  is positive only for entries at 09:15-09:17, and about zero or negative from 09:19, or from
+  09:18 under stress. The edge has shrunk to the first two or three minutes after the open,
+  where prints are least fillable.
+- **Straddle:** jumps from minute to minute (confirmation year: -23.8k at 09:16, +25.5k at
+  09:20, -18.4k at 09:29), so it is noise.
+
+**Verdict: do not build it.**
+- The primary variant failed confirmation.
+- The open-print backtest overstated the recent year by 2-4x on the same days.
+- What remains is a first-minutes effect that neither manual nor automated orders can rely on.
+
+The expiry-day check above can keep running, but no longer gates a decision.
+
+The scripts (downloader, test and minute sweep) were run from the session scratchpad and are
+not in the repo. Data is in `data/intraday/nifty_1m/` (gitignored parquet).

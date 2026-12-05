@@ -210,8 +210,10 @@ class RulesDecisionEngine:
         now: datetime,
         params: PlaybookParams,
         memory: DayMemory,
+        liquidity: LiquidityConfig | None = None,
     ) -> list[RulesProposal]:
-        """Playbook intents for one symbol's context, with plans and leg liquidity checks."""
+        """Playbook intents for one symbol's context, with plans and leg liquidity checks.
+        ``liquidity`` overrides the engine's checks (a shadow book's own spread cap)."""
         out: list[RulesProposal] = []
         for intent, violations in generate_intents(ctx, memory, params, self.events):
             plan = None
@@ -220,7 +222,7 @@ class RulesDecisionEngine:
                 if plan is not None:
                     # Validate the selected hedge legs, not merely ATM liquidity. Keep
                     # selection and strategy rules unchanged; an unsafe basket is rejected.
-                    liq = self.liquidity
+                    liq = liquidity or self.liquidity
                     for leg in plan.legs:
                         rows = chain[chain["contract_symbol"] == leg.symbol]
                         mid = (leg.bid + leg.ask) / 2

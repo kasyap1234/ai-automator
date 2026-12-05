@@ -204,6 +204,8 @@ class ShadowBookConfig(BaseModel):
     # underlyings to score; None = the live rules_symbols. Others (e.g. SENSEX) are fetched
     # and recorded for the shadow book only.
     symbols: list[str] | None = None
+    # selected-leg bid-ask spread cap for this book (None = liquidity.max_bid_ask_spread_pct)
+    max_spread_pct: float | None = Field(default=None, gt=0.0, le=20.0)
 
     @model_validator(mode="after")
     def _known(self) -> ShadowBookConfig:

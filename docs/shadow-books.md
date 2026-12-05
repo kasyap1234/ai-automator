@@ -30,6 +30,22 @@ Nothing they do is sent to Telegram, and they cannot change the live book.
 | SC_DTE_1_7 | SWING_CREDIT at 1-7 days to expiry (live: 2-5) | Do the extra DTE 1 / 6-7 trades pay? |
 | SC_NO_IV_FLOOR | SWING_CREDIT with no IV floor (live: IV >= 11) | Do the extra low-IV trades pay? |
 | SC_SENSEX | Live SWING_CREDIT on SENSEX (BSE weekly, Thursday expiry) | Is the backtest loss real, or BSE end-of-day data quality? |
+| FS_SENSEX | Live FAR_STRANGLE on SENSEX, 1 lot, entry 2 sessions before the Thursday expiry | Are far-OTM SENSEX weeklies overpriced like NIFTY's? SENSEX bhavcopy is too poor to backtest it |
+| SC_FINNIFTY | Live SWING_CREDIT on FINNIFTY (monthly), leg spread cap 2.5% (`max_spread_pct`; live 1.5%) | Does round 3's weak FINNIFTY pass hold on live quotes? |
+| EXPIRY_STRADDLE | NIFTY expiry day: sell the ATM straddle at 09:20, 30% stop per leg, out by 15:15 | Does the weak 1-minute result (docs/strategy-review-intraday-2026-12-05.md) hold on real bid/ask? |
+
+EXPIRY_STRADDLE needs a stop on each leg, which the live exit tracker does not model. So it
+is not scored in the cycle: `shadow-report` scores it from the 5-minute recordings of each NIFTY
+expiry day (`zero_dte_check.score_recorded_straddle`):
+- sold at the bids of the first snapshot at or after 09:20;
+- a leg whose ask reaches bid x 1.3 at a later snapshot is stopped at that level plus 2%, as a
+  broker stop order would fill;
+- otherwise each leg is bought back at its last ask by 15:15;
+- gross of charges, about INR 100-150 per lot round trip.
+
+The snapshot's own ask comes up to 5 minutes after the stop and overshoots: on 2026-12-01 it
+doubled the loss compared with 1-minute data. The snapshots also miss short spikes, so stops are
+undercounted.
 
 The SC_* books also take every live bull-put trade. Judge them on the **Extra** columns of
 the report, which count only trades the live book did not hold.

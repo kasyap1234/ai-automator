@@ -26,6 +26,7 @@ from datetime import date, datetime, time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ai_automator.config import LiquidityConfig
 from ai_automator.execution_models import DailyRiskState
 from ai_automator.runtime.advisory_tracker import AdvisoryTracker, TrackedAdvisory
 from ai_automator.strategies.playbook import DayMemory, PlaybookParams
@@ -121,6 +122,7 @@ class ShadowBook:
     params: PlaybookParams
     tracker: ShadowTracker
     symbols: tuple[str, ...] | None = None  # None = the live rules_symbols
+    liquidity: LiquidityConfig | None = None  # None = the live leg checks
     memory: DayMemory = field(default_factory=DayMemory)
     day: date | None = None
 
@@ -149,12 +151,18 @@ class ShadowRunner:
     ) -> None:
         self.orch = orch
         root = Path(shadow_dir)
+        live_liq = getattr(orch.rules_engine, "liquidity", None) or LiquidityConfig()
         self.books = [
             ShadowBook(
                 name=b.name,
                 params=replace(base_params, enabled=tuple(b.strategies), **b.params),
                 tracker=ShadowTracker(root / f"{b.name}.db"),
                 symbols=tuple(s.upper() for s in b.symbols) if b.symbols else None,
+                liquidity=(
+                    live_liq.model_copy(update={"max_bid_ask_spread_pct": b.max_spread_pct})
+                    if b.max_spread_pct
+                    else None
+                ),
             )
             for b in books
         ]
@@ -200,7 +208,9 @@ class ShadowRunner:
             for a in orch.advisory_tracker.get_open_tracked()
         }
         for ctx, chain in inputs:
-            for rp in engine.proposals_for(ctx, chain, now, book.params, book.memory):
+            for rp in engine.proposals_for(
+                ctx, chain, now, book.params, book.memory, book.liquidity
+            ):
                 it = rp.intent
                 product = "NRML" if it.holding == "swing" else "MIS"
                 if any(
@@ -301,12 +311,38 @@ class ShadowRunner:
         return closed
 
 
-def shadow_report(shadow_dir: str | Path) -> str:
+EXPIRY_STRADDLE_START = "2026-12-01"  # first recorded session
+
+
+def expiry_straddle_rows(recordings_dir: str | Path, symbol: str = "NIFTY") -> list[dict]:
+    """Shadow book EXPIRY_STRADDLE: the 09:20 expiry-day straddle scored on each recorded
+    session (``<recordings_dir>/<date>/option_chains.parquet``). It needs per-leg stops, which
+    the live tracker does not model, so it is scored from the recordings, not in the cycle."""
+    from ai_automator.backtest.zero_dte_check import load_recorded_day, score_recorded_straddle
+
+    rows = []
+    for day_dir in sorted(Path(recordings_dir).glob("20*")):
+        if day_dir.name < EXPIRY_STRADDLE_START:
+            continue
+        try:
+            rec = load_recorded_day(day_dir)
+            row = score_recorded_straddle(rec, symbol) if rec is not None and len(rec) else None
+        except Exception as exc:
+            logger.warning("Expiry straddle scoring failed for %s: %s", day_dir.name, exc)
+            continue
+        if row:
+            rows.append(row)
+    return rows
+
+
+def shadow_report(shadow_dir: str | Path, recordings_dir: str | Path | None = None) -> str:
     """Per-book summary of closed shadow trades, open trades and signals. "Extra" counts only
-    trades the live book did not also hold (what a sleeve or variant would have added)."""
+    trades the live book did not also hold (what a sleeve or variant would have added).
+    With ``recordings_dir`` (the live recordings), also the EXPIRY_STRADDLE book."""
     root = Path(shadow_dir)
     dbs = sorted(root.glob("*.db"))
-    if not dbs:
+    straddle = expiry_straddle_rows(recordings_dir) if recordings_dir else []
+    if not dbs and not straddle:
         return f"No shadow books in {root}"
     lines = [
         f"{'Book':<16} {'Closed':>6} {'Win%':>5} {'P&L INR':>9} {'Avg/lot':>8} {'Worst':>8} "
@@ -340,8 +376,22 @@ def shadow_report(shadow_dir: str | Path) -> str:
             f"| {sig.get('OPENED', 0)}/{sig.get('BLOCKED', 0)}/{sig.get('GATE', 0)}/"
             f"{sig.get('NO_PLAN', 0)}"
         )
+    if straddle:
+        n = len(straddle)
+        pnl = [r["pnl_inr"] for r in straddle]
+        wins = sum(p > 0 for p in pnl)
+        lines.append(
+            f"{'EXPIRY_STRADDLE':<16} {n:>6} {100 * wins / n:>5.0f} {sum(pnl):>9,.0f} "
+            f"{sum(pnl) / n:>8,.0f} {min(pnl):>8,.0f} {0:>4} | {n:>5} {100 * wins / n:>5.0f} "
+            f"{sum(pnl):>9,.0f} | stops {sum(r['stops'] for r in straddle)}"
+        )
     lines.append(
         "P&L: closed at the exit alert's bid/ask, before charges. Few trades say little; "
         "see docs/shadow-books.md."
     )
+    if straddle:
+        lines.append(
+            "EXPIRY_STRADDLE: NIFTY expiry days from the 5-min recordings (1 lot, 09:20 entry, "
+            "30% per-leg stops, out by 15:15); snapshots miss short spikes."
+        )
     return "\n".join(lines)

@@ -47,7 +47,8 @@ def load_recorded_day(day_dir: Path) -> pd.DataFrame | None:
         "ltp",
         "spot_price",
     ]
-    d = pd.read_parquet(path, columns=cols)
+    d = pd.read_parquet(path)
+    d = d[[c for c in [*cols, "lot_size"] if c in d.columns]]
     d["timestamp"] = pd.to_datetime(d["timestamp"])
     if d["timestamp"].dt.tz is None:
         d["timestamp"] = d["timestamp"].dt.tz_localize("Asia/Kolkata")
@@ -156,6 +157,80 @@ def check_day(
         bt_pts=round(t["pnl_pts"], 2),
         rec_pts=round(rec_pts, 2),
         lot=t["lot"],
+    )
+
+
+def score_recorded_straddle(
+    rec: pd.DataFrame,
+    symbol: str = "NIFTY",
+    sl: float = 0.30,
+    entry_after: time = time(9, 20),
+    exit_by: time = time(15, 15),
+    stop_slip: float = 0.02,
+) -> dict | None:
+    """The expiry-day short straddle scored on one recorded day alone (no bhavcopy).
+
+    Shadow book EXPIRY_STRADDLE (docs/shadow-books.md), the rule the 1-minute re-test found
+    consistent but weak (docs/strategy-review-intraday-2026-12-05.md): on the symbol's expiry
+    day, sell the ATM straddle (parity on recorded mids) at the bids of the first snapshot at or
+    after ``entry_after``. A leg whose ask reaches bid x (1 + sl) at a later snapshot is stopped
+    at that level plus ``stop_slip`` (a broker stop order sits there; the snapshot's own ask is
+    up to 5 minutes later and overshoots, about 2x the loss on 2026-12-01 vs 1-min data);
+    otherwise it is bought back at its ask at the last snapshot at or before ``exit_by``.
+    Gross of charges. 5-minute snapshots miss short spikes that would have hit a stop."""
+    day = rec.timestamp.iloc[0].date()
+    r = rec[(rec.underlying == symbol) & (rec.expiry.dt.date == day)]
+    if r.empty:
+        return None  # not this symbol's expiry day
+    times = sorted(r.timestamp.unique())
+    entry_ts = [x for x in times if x.time() >= entry_after][:3]
+    exit_ts = [x for x in times if x.time() <= exit_by]
+    entry = None
+    for ts in entry_ts:
+        snap = r[(r.timestamp == ts) & (r.bid > 0) & (r.ask >= r.bid)]
+        mid = snap.assign(mid=(snap.bid + snap.ask) / 2)
+        picked = pick_strikes(
+            mid[mid.option_type == "CE"].set_index("strike")["mid"],
+            mid[mid.option_type == "PE"].set_index("strike")["mid"],
+            0.0,
+            0.0,
+        )
+        if picked is None:
+            continue
+        k = picked[2][0][1]
+        q = {ot: _quote(snap, ot, k) for ot in ("CE", "PE")}
+        if all(q.values()):
+            entry = (ts, k, q)
+            break
+    if entry is None or not exit_ts or exit_ts[-1] <= entry[0]:
+        return None
+    ts0, k, q0 = entry
+    later = [x for x in times if ts0 < x <= exit_ts[-1]]
+    pts, stops = 0.0, 0
+    for ot in ("CE", "PE"):
+        bid0, last_ask = q0[ot][0], q0[ot][1]
+        exit_px = None
+        for ts in later:
+            q = _quote(r[r.timestamp == ts], ot, k)
+            if q is None:
+                continue
+            last_ask = q[1]
+            if q[1] >= bid0 * (1 + sl):
+                exit_px, stops = bid0 * (1 + sl) * (1 + stop_slip), stops + 1
+                break
+        pts += bid0 - (exit_px if exit_px is not None else last_ask)
+    lots = r.lot_size.dropna() if "lot_size" in r.columns else pd.Series(dtype=float)
+    lot = int(lots.iloc[0]) if len(lots) else 0
+    return dict(
+        date=day,
+        symbol=symbol,
+        strike=k,
+        entry_time=ts0.strftime("%H:%M:%S"),
+        credit=round(sum(q[0] for q in q0.values()), 2),
+        pts=round(pts, 2),
+        stops=stops,
+        lot=lot,
+        pnl_inr=round(pts * lot, 2),
     )
 
 
