@@ -120,6 +120,7 @@ class ShadowBook:
     name: str
     params: PlaybookParams
     tracker: ShadowTracker
+    symbols: tuple[str, ...] | None = None  # None = the live rules_symbols
     memory: DayMemory = field(default_factory=DayMemory)
     day: date | None = None
 
@@ -153,24 +154,42 @@ class ShadowRunner:
                 name=b.name,
                 params=replace(base_params, enabled=tuple(b.strategies), **b.params),
                 tracker=ShadowTracker(root / f"{b.name}.db"),
+                symbols=tuple(s.upper() for s in b.symbols) if b.symbols else None,
             )
             for b in books
         ]
 
-    def run_cycle(self, now: datetime) -> list[str]:
-        """Score this cycle's cached rules inputs for every book; return notes on entries."""
+    async def run_cycle(self, now: datetime) -> list[str]:
+        """Score this cycle's rules inputs for every book; return notes on entries. Live
+        symbols reuse the live cycle's cached data; shadow-only symbols are fetched here,
+        after the live alerts went out."""
         engine = self.orch.rules_engine
         if engine is None or engine.last_inputs_at != now:
             return []  # the live cycle did not fetch data for this slot
+        inputs = {ctx.symbol: (ctx, chain) for ctx, chain in engine.last_inputs}
+        live_symbols = [s.upper() for s in self.orch.config.runtime.rules_symbols]
+        extra = sorted({s for b in self.books for s in (b.symbols or ())} - set(live_symbols))
+        for sym in extra:
+            try:
+                ctx, chain = await engine._context(sym, now)
+            except Exception as exc:
+                logger.warning("Shadow context for %s failed: %s", sym, exc)
+                continue
+            if ctx is not None and not chain.empty:
+                inputs[sym] = (ctx, chain)
         notes: list[str] = []
         for book in self.books:
+            symbols = book.symbols or tuple(live_symbols)
+            book_inputs = [inputs[s] for s in symbols if s in inputs]
             try:
-                notes.extend(self._run_book(book, now, engine))
+                notes.extend(self._run_book(book, now, engine, book_inputs))
             except Exception as exc:
                 logger.warning("Shadow book %s cycle failed: %s", book.name, exc)
         return notes
 
-    def _run_book(self, book: ShadowBook, now: datetime, engine: Any) -> list[str]:
+    def _run_book(
+        self, book: ShadowBook, now: datetime, engine: Any, inputs: list[tuple[Any, Any]]
+    ) -> list[str]:
         book.roll_day(now)
         orch = self.orch
         notes: list[str] = []
@@ -180,7 +199,7 @@ class ShadowRunner:
             (a.underlying, frozenset(leg["symbol"] for leg in a.legs))
             for a in orch.advisory_tracker.get_open_tracked()
         }
-        for ctx, chain in engine.last_inputs:
+        for ctx, chain in inputs:
             for rp in engine.proposals_for(ctx, chain, now, book.params, book.memory):
                 it = rp.intent
                 product = "NRML" if it.holding == "swing" else "MIS"

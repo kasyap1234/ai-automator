@@ -355,7 +355,12 @@ def _cmd_run_live(config_path: str) -> int:
             provider=provider,
             recordings_root=Path(cfg.storage.recordings_dir) / "live",
             interval_seconds=cfg.runtime.record_interval_seconds,
-            symbols=list(cfg.runtime.rules_symbols),
+            symbols=list(
+                dict.fromkeys(
+                    [*cfg.runtime.rules_symbols]
+                    + [s for b in cfg.runtime.shadow_books for s in (b.symbols or [])]
+                )
+            ),
             include_breadth=False,
         )
         if cfg.runtime.record_sessions

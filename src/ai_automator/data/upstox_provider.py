@@ -32,7 +32,11 @@ _INDEX_KEYS: dict[str, str] = {
     "BANKNIFTY": "NSE_INDEX|Nifty Bank",
     "FINNIFTY": "NSE_INDEX|Nifty Fin Service",
     "MIDCPNIFTY": "NSE_INDEX|NIFTY MID SELECT",
+    "SENSEX": "BSE_INDEX|SENSEX",
 }
+# Indices whose options are not in the NSE instrument master: expiries, lot sizes and
+# contract symbols come from /v2/option/contract instead (once per instrument day)
+_CONTRACT_API_INDICES = {"SENSEX"}
 _INDIA_VIX_KEY = "NSE_INDEX|India VIX"
 
 _CANDLE_TF_MAP: dict[str, tuple[str, int, int]] = {
@@ -240,7 +244,7 @@ class UpstoxDataProvider(MarketDataProvider):
 
         universe: list[UnderlyingUniverseItem] = []
         for idx_sym in _INDEX_KEYS:
-            if idx_sym in self._expiries_by_underlying:
+            if idx_sym in self._expiries_by_underlying and idx_sym not in _CONTRACT_API_INDICES:
                 universe.append(
                     UnderlyingUniverseItem(
                         symbol=idx_sym,
@@ -384,13 +388,35 @@ class UpstoxDataProvider(MarketDataProvider):
         inst_key = self._resolve_underlying_key(sym_u)
         if not inst_key:
             return []
+        expiries = await self._load_contracts(sym_u, inst_key)
+        return [d for d in expiries if d >= ref_date]
+
+    async def _load_contracts(self, sym_u: str, inst_key: str) -> list[date]:
+        """Expiries, lot sizes and contract symbols of one underlying from the option-contract
+        API (indices outside the NSE master, e.g. SENSEX). Cached until the next daily
+        instrument reload, which rebuilds the expiry map from the NSE master only."""
         res = await self._api_get("/v2/option/contract", params={"instrument_key": inst_key})
         expiries: set[date] = set()
         for row in res.get("data") or []:
             exp_d = _parse_expiry(row.get("expiry"))
-            if exp_d is not None and exp_d >= ref_date:
-                expiries.add(exp_d)
-        return sorted(expiries)
+            if exp_d is None:
+                continue
+            expiries.add(exp_d)
+            lot = int(row.get("lot_size") or 0)
+            if lot > 0:
+                self._lot_by_expiry[(sym_u, exp_d)] = lot
+            key = str(row.get("instrument_key") or "").strip()
+            trading_sym = str(row.get("trading_symbol") or "").strip().upper()
+            if key and trading_sym:
+                self._symbol_to_key[trading_sym] = key
+                self._key_to_symbol[key] = trading_sym
+        out = sorted(expiries)
+        if out and sym_u in _CONTRACT_API_INDICES:
+            self._expiries_by_underlying[sym_u] = out
+            nearest = next((self._lot_by_expiry.get((sym_u, d)) for d in out), None)
+            if nearest:
+                self._lot_sizes[sym_u] = nearest
+        return out
 
     async def _fetch_nearest_futures(
         self,
@@ -556,6 +582,13 @@ class UpstoxDataProvider(MarketDataProvider):
     async def get_quotes(self, symbols: list[str]) -> dict[str, QuoteTick]:
         """Batch best bid/ask/LTP for option legs (one request per 450 instruments)."""
         await self._ensure_instruments()
+        # after a restart, contracts of contract-API indices are unknown until loaded
+        for und in {s.split()[0].upper() for s in symbols if s.split()} & _CONTRACT_API_INDICES:
+            if und not in self._expiries_by_underlying:
+                try:
+                    await self._load_contracts(und, _INDEX_KEYS[und])
+                except Exception as exc:
+                    logger.warning("Contract list for %s unavailable: %s", und, exc)
         key_by_symbol: dict[str, str] = {}
         for sym in symbols:
             key = self._symbol_to_key.get(sym.strip().upper()) or self._symbol_to_key.get(sym)

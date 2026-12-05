@@ -32,7 +32,7 @@ from ai_automator.models import (
     Timeframe,
     UnderlyingUniverseItem,
 )
-from ai_automator.runtime.orchestrator import TradingEngineOrchestrator
+from ai_automator.runtime.orchestrator import INDEX_SYMBOLS, TradingEngineOrchestrator
 
 logger = logging.getLogger(__name__)
 
@@ -240,6 +240,19 @@ class LiveSessionRecorderLoop:
         universe = await self.provider.get_fno_universe()
         if self.symbols is not None:
             universe = [u for u in universe if u.symbol.upper() in self.symbols]
+            # indices outside the NSE instrument universe (SENSEX on BSE) are still recorded
+            listed = {u.symbol.upper() for u in universe}
+            universe += [
+                UnderlyingUniverseItem(
+                    symbol=s,
+                    exchange="BSE" if s == "SENSEX" else "NSE",
+                    is_index=True,
+                    sector="INDEX",
+                    has_weekly_expiry=s == "SENSEX",
+                )
+                for s in sorted(self.symbols - listed)
+                if s in INDEX_SYMBOLS
+            ]
         rec.record_universe(universe)
 
         candles_saved = 0

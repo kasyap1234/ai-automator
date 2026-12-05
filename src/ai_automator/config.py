@@ -193,6 +193,9 @@ class ShadowBookConfig(BaseModel):
     strategies: list[str] = Field(min_length=1)
     # PlaybookParams overrides, e.g. {"sc_bear_side": true}
     params: dict[str, object] = Field(default_factory=dict)
+    # underlyings to score; None = the live rules_symbols. Others (e.g. SENSEX) are fetched
+    # and recorded for the shadow book only.
+    symbols: list[str] | None = None
 
     @model_validator(mode="after")
     def _known(self) -> ShadowBookConfig:
@@ -203,6 +206,13 @@ class ShadowBookConfig(BaseModel):
         unknown = [s for s in self.strategies if s not in STRATEGIES]
         if unknown:
             raise ValueError(f"shadow book {self.name}: unknown strategies {unknown}")
+        from ai_automator.backtest.engine import INDEX_SYMBOLS
+
+        if self.symbols is not None:
+            self.symbols = [s.upper() for s in self.symbols]
+            bad_sym = [s for s in self.symbols if s not in INDEX_SYMBOLS]
+            if not self.symbols or bad_sym:
+                raise ValueError(f"shadow book {self.name}: symbols must be indices, not {bad_sym}")
         names = {f.name for f in fields(PlaybookParams)}
         bad = [k for k in self.params if k not in names or k == "enabled"]
         if bad:

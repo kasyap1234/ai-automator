@@ -861,7 +861,7 @@ class TradingEngineOrchestrator:
             if self.shadow is not None:
                 # after the live alerts went out, on the same cached market data
                 try:
-                    result.notes.extend(self.shadow.run_cycle(now_ist))
+                    result.notes.extend(await self.shadow.run_cycle(now_ist))
                 except Exception as exc:
                     logger.warning("Shadow cycle failed: %s", exc)
             return result
