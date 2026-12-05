@@ -113,3 +113,9 @@ def test_expiry_day_check_counts_stops_on_both_sides():
     )
     assert row["bt_stops"] == 1 and row["rec_stops"] == 1
     assert row["rec_pts"] == pytest.approx((29 - 50) + (31 - 2))
+
+
+def test_a_day_before_the_nearest_expiry_is_not_compared():
+    b = _bhav(high_ce=36.0).assign(expiry=DAY + pd.Timedelta(days=7))
+    rec = _recorded(ce_ask_later=20.0).assign(expiry=DAY + pd.Timedelta(days=7))
+    assert check_day(rec, b, "NIFTY", CHECKED[0], time(9, 15), time(15, 20)) is None

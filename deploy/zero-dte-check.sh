@@ -27,7 +27,9 @@ echo "== updating NSE bhavcopy"
 uv run python -m ai_automator.data.nse_bhavcopy download --start "$START"
 uv run python -m ai_automator.data.nse_bhavcopy build
 
-echo "== comparing"
 mkdir -p data/zero_dte_check
-uv run python -m ai_automator.backtest.zero_dte_check --recordings "$DEST" --start "$START" \
-  --csv "data/zero_dte_check/$(date +%F).csv" | tee "data/zero_dte_check/$(date +%F).txt"
+for ENTRY in 09:15 09:20; do   # first snapshot after the open, and the classic 9:20 entry
+  echo "== comparing, entry at the first snapshot at/after $ENTRY"
+  uv run python -m ai_automator.backtest.zero_dte_check --recordings "$DEST" --start "$START" \
+    --entry "$ENTRY" --csv "data/zero_dte_check/$(date +%F)-${ENTRY/:/}.csv"
+done | tee "data/zero_dte_check/$(date +%F).txt"

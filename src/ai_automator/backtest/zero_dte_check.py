@@ -81,7 +81,9 @@ def check_day(
     if b.empty:
         return None
     bt = run_symbol(b, v, Fills())
-    if not bt or bt[0]["tdte"] != 0:
+    # only one day of bhavcopy is passed, so run_symbol's trading-day DTE is always 0 here:
+    # an expiry day is one whose nearest expiry is that same date
+    if not bt or pd.Timestamp(bt[0]["expiry"]) != day:
         return None  # not an expiry day for this symbol, or no usable open prints
     t = bt[0]
     r = rec[(rec.underlying == symbol) & (rec.expiry == t["expiry"])]
