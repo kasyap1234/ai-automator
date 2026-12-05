@@ -31,4 +31,5 @@ data/nse_bhavcopy/
 # agent worktrees
 .claude/worktrees/
 data/live_compare/
+data/zero_dte_check/
 data/market_holidays.json
