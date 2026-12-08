@@ -138,7 +138,7 @@ async def test_shadow_only_symbol_is_fetched_and_scored_without_touching_live(
         return await real_context(sym, now, benchmark)
 
     orch.rules_engine._context = spy  # type: ignore[union-attr,method-assign]
-    res = await orch.run_decision_cycle(now_ist=NOW, render_charts=False)
+    res = await orch.run_decision_cycle(now_ist=NOW)
 
     assert [a.underlying for a in res.advisories] == ["NIFTY"] and len(sent) == 1  # live only
     assert fetched == ["NIFTY", "SENSEX"]  # live symbol, then the shadow-only one

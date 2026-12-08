@@ -43,10 +43,12 @@ import numpy as np
 import pandas as pd
 
 from ai_automator.backtest.engine import INDEX_SYMBOLS
+from ai_automator.market_calendar import TradingCalendar, nse_calendar
 from ai_automator.strategies.features import (
     MarketContext,
     _atr,
     _ema,
+    _sessions_to_expiry,
     _trend,
     daily_regime_features,
     infer_strike_step,
@@ -185,9 +187,7 @@ BAD_PRINT_REL = 0.35
 BAD_PRINT_ABS = 0.02
 
 
-def bad_print_mask(
-    g: pd.DataFrame, d: date, spot_close: float, spot_open: float
-) -> np.ndarray:
+def bad_print_mask(g: pd.DataFrame, d: date, spot_close: float, spot_open: float) -> np.ndarray:
     """Flag traded contracts whose close or open print is off the local volatility smile.
 
     Bhavcopy closes/opens can be a single odd-lot trade (e.g. a FINNIFTY 25200 PE close of 199
@@ -334,6 +334,12 @@ class DailyMarket:
         days = sorted({d for (_s, d) in self._slices})
         # every bhavcopy day is an NSE session: the engine's exact session calendar
         self.session_days: set[date] = set(days)
+        # the strategies count sessions to expiry on these exact days, not the live
+        # holiday list (which only knows recent years' movable holidays)
+        base = nse_calendar()
+        self.calendar = TradingCalendar(
+            base.holidays, base.special, base.known_years, observed=self.session_days
+        )
         if start:
             days = [d for d in days if d >= start]
         if end:
@@ -454,15 +460,41 @@ class DailyMarket:
         return float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"])
 
     def day_leg_prints(self, sym: str, d: date) -> dict[str, tuple[float, float, float, bool]]:
-        """contract symbol -> (high, low, close, traded) for the day, from the bhavcopy."""
+        """contract symbol -> (high, low, close, traded) for the day, from the bhavcopy.
+
+        An untraded row's close is the last traded close carried forward (possibly days
+        old), so with ``model_untraded`` it is replaced by today's modelled close, as the
+        close snapshot prices it; the stress implies each leg's vol from this close."""
         g = self._day_opts(sym, d)
         if g is None:
             return {}
+        close = g["close"].to_numpy(dtype=float)
+        traded = g["volume"].to_numpy() > 0
+        bar = self.daily.get(sym)
+        if self.model_untraded and (~traded).any() and bar is not None and d in bar.index:
+            days = np.array([(e - d).days for e in g["expiry"]], dtype=float)
+            model = model_untraded_prices(
+                float(bar.at[d, "close"]),
+                g["strike"].to_numpy(dtype=float),
+                (g["option_type"] == "CE").to_numpy(),
+                (np.maximum(days, 0.0) + 0.01) / 365.0,
+                days,
+                close,
+                traded,
+            )
+            use = ~traded & np.isfinite(model)
+            close = np.where(use, np.maximum(0.05, np.round(model / 0.05) * 0.05), close)
         return {
-            contract_symbol(sym, e, k, ot): (float(h), float(lo), float(c), bool(v > 0))
-            for e, k, ot, h, lo, c, v in zip(
-                g["expiry"], g["strike"], g["option_type"], g["high"], g["low"], g["close"],
-                g["volume"], strict=True,
+            contract_symbol(sym, e, k, ot): (float(h), float(lo), float(c), bool(t))
+            for e, k, ot, h, lo, c, t in zip(
+                g["expiry"],
+                g["strike"],
+                g["option_type"],
+                g["high"],
+                g["low"],
+                close,
+                traded,
+                strict=True,
             )
         }
 
@@ -646,6 +678,7 @@ class DailyMarket:
             day_change_pct=day_chg,
             rs_vs_index=(day_chg - bench) if bench is not None else None,
             expiry_ivs=expiry_ivs,
+            sessions_to_expiry=_sessions_to_expiry(d, exp, self.calendar),
             expiries=tuple(
                 sorted(date.fromisoformat(e) for e in chain["expiry"].unique() if e > d.isoformat())
             ),

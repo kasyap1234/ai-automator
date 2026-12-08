@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
-from ai_automator.execution_models import ExecutionReport, OrderSide, TradePlan
+from ai_automator.execution_models import OrderSide, TradePlan
 
 
 class NSEOptionsCostModel(BaseModel):
@@ -38,23 +38,6 @@ def compute_leg_charges_inr(
     stamp = turnover * cfg.stamp_duty_buy_pct if side == OrderSide.BUY else 0.0
     gst = (brokerage + exch_txn + sebi) * cfg.gst_pct
     return round(brokerage + stt + exch_txn + sebi + stamp + gst, 2)
-
-
-def compute_report_charges_inr(
-    report: ExecutionReport,
-    model: NSEOptionsCostModel | None = None,
-) -> float:
-    """Sum statutory charges across all filled legs (and any auto-unwinds) in a report."""
-    total = 0.0
-    for leg in (*report.leg_results, *report.unwind_results):
-        if leg.filled_qty > 0 and leg.avg_price > 0:
-            total += compute_leg_charges_inr(
-                side=leg.side,
-                price=leg.avg_price,
-                qty=leg.filled_qty,
-                model=model,
-            )
-    return round(total, 2)
 
 
 def estimate_plan_roundtrip_charges_inr(

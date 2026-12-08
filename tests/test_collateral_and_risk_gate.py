@@ -8,6 +8,7 @@ import pytest
 
 from ai_automator.config import CollateralConfig, ExecutionConfig, RiskConfig
 from ai_automator.data.provider import IST
+from ai_automator.execution.costs import estimate_plan_roundtrip_charges_inr
 from ai_automator.execution_models import (
     AccountMarginSnapshot,
     ActivePosition,
@@ -20,7 +21,6 @@ from ai_automator.execution_models import (
     TradePlan,
 )
 from ai_automator.models import OptionType
-from ai_automator.execution.costs import estimate_plan_roundtrip_charges_inr
 from ai_automator.risk.collateral import compute_collateral_summary, compute_defined_risk_and_reward
 from ai_automator.risk.gate import RiskGate
 
@@ -495,9 +495,13 @@ def test_estimate_plan_roundtrip_charges_and_cost_to_reward_gate() -> None:
     chg_buy = estimate_plan_roundtrip_charges_inr(buy_opt, lots=1)
     assert chg_buy >= 47.20
 
-    gate = RiskGate(RiskConfig(max_charges_to_reward_pct=12.0), CollateralConfig(), ExecutionConfig())
+    gate = RiskGate(
+        RiskConfig(max_charges_to_reward_pct=12.0), CollateralConfig(), ExecutionConfig()
+    )
     now = datetime(2026, 11, 26, 10, 30, tzinfo=IST)
-    verdict = gate.evaluate_entry(buy_opt, _account(), DailyRiskState(trading_date=now.date()), [], now)
+    verdict = gate.evaluate_entry(
+        buy_opt, _account(), DailyRiskState(trading_date=now.date()), [], now
+    )
     assert verdict.approved is False
     assert any("round-trip charges" in r.lower() for r in verdict.reasons)
 

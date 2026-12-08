@@ -6,7 +6,6 @@ from datetime import date
 
 import pytest
 
-from ai_automator.data.upstox_backfill import compute_bs_iv_and_greeks, synthesize_bid_ask
 from ai_automator.execution.costs import NSEOptionsCostModel, compute_leg_charges_inr
 from ai_automator.execution_models import (
     OrderSide,
@@ -64,21 +63,3 @@ def test_spread_risk_floor_ignores_understated_llm_estimate() -> None:
     )
     risk_lot, _ = compute_defined_risk_and_reward(plan)
     assert risk_lot == pytest.approx(100.0 * 65)
-
-
-def test_bs_iv_and_greeks_inversion_and_bid_ask() -> None:
-    iv, delta, gamma, theta, vega = compute_bs_iv_and_greeks(
-        option_price=220.0,
-        spot=24500.0,
-        strike=24500.0,
-        tte_years=7.0 / 365.0,
-        option_type=OptionType.CE,
-    )
-    assert 10.0 <= iv <= 30.0
-    assert 0.45 <= delta <= 0.60
-    assert gamma > 0
-    assert theta < 0
-    assert vega > 0
-
-    bid, ask = synthesize_bid_ask(150.0, spot=24500.0, strike=24500.0, is_index=True)
-    assert 0 < bid < 150.0 < ask

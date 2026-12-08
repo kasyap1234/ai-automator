@@ -15,33 +15,9 @@ collateral:
 
 liquidity:
   max_bid_ask_spread_pct: 1.5
-  min_atm_oi: 50000
-  min_atm_volume: 1000
-  # Each selected leg of a rules entry, wings included, in lots of that index (the ATM
-  # floors above are scanner-only; on far monthly wings they blocked most monthly trades)
+  # Each selected leg of a rules entry, wings included, in lots of that index
   min_leg_oi_lots: 100
   min_leg_volume_lots: 10
-  min_option_ltp: 5.0
-  strike_window: 10  # menu must reach 8-10 strikes OTM for wider debit spreads
-  min_abs_delta: 0.15
-  max_abs_delta: 0.75
-
-expiry:
-  auto_roll_0dte: true
-  stock_monthly_roll_dte: 2
-
-scanner:
-  top_n_candidates: 10
-  timeframes: ["1d", "1h", "15m", "5m"]
-  pivot_left: 3
-  pivot_right: 3
-  atr_period: 14
-  rvol_period: 20
-  rvol_spike_threshold: 2.0
-  pillar_weights:
-    structure: 0.45
-    derivatives: 0.35
-    relative_strength: 0.20
 
 risk:
   max_risk_per_trade_pct: 7.0  # max-loss cap per trade at weight 1.0; strategies scale it (playbook size_scales)
@@ -84,36 +60,6 @@ risk:
 
 execution:
   market_protection_pct: 1.5
-  default_tick_size: 0.05
-  product: "MIS"
-
-llm:
-  screener:
-    backend: "codex_cli"
-    model: "gpt-5.6-luna"
-    reasoning_effort: "low"
-    timeout_seconds: 60.0
-  trader:
-    backend: "codex_cli"
-    model: "gpt-6-luna"
-    reasoning_effort: "medium"
-    timeout_seconds: 120.0
-  devils_advocate:
-    backend: "codex_cli"
-    model: "gpt-5.6-terra"
-    reasoning_effort: "medium"
-    timeout_seconds: 120.0
-  fallback:
-    backend: "litellm"
-    model: "gemini/gemini-2.5-flash"
-    daily_budget_inr: 50.0
-
-charts:
-  output_dir: "data/charts"
-  style: "nightclouds"
-  lookback_15m: 60
-  lookback_5m: 75
-  level_visibility_pct: 2.5
 
 storage:
   recordings_dir: "data/recordings"
@@ -121,8 +67,6 @@ storage:
   events_path: "config/events.yaml"
 
 runtime:
-  # "rules" = deterministic backtested playbook (no LLM calls). "ai" = LLM debate graph (off).
-  decision_engine: "rules"
   rules_symbols: ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"]  # stocks lost on positional trend (2.4y NSE test)
   # Positional strategies only (validated 2010-2026). The intraday ones (TREND_ORB,
   # TREND_PULLBACK, RANGE_FADE) lost in 2 of 3 periods of the Jul-Nov 2026 intraday test;
@@ -133,10 +77,6 @@ runtime:
   # Save candles + option chains for rules_symbols every 5 min during market hours into
   # <recordings_dir>/live/<date>/ so intraday ideas can be re-tested on all four indices.
   record_sessions: true
-  enable_final_synthesis: true
-  bypass_screener: true
-  enable_live_context: true
-  enable_event_wakeups: true
   auto_track_advisories: true
   premarket_ping_ist: "08:55"
   # no positional ENTRY alert after this wall-clock time (too late to place 2-4 legs by hand

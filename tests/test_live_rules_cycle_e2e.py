@@ -7,7 +7,6 @@ import math
 import sqlite3
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 
 import httpx
 import numpy as np
@@ -113,7 +112,6 @@ class FakeUpstox(MarketDataProvider):
 @pytest.mark.asyncio
 async def test_rules_cycle_sends_tracks_and_exits_on_premium(tmp_path: Path) -> None:
     cfg = AppConfig()
-    cfg.runtime.decision_engine = "rules"
     cfg.runtime.rules_symbols = ["NIFTY"]
     cfg.telegram.enabled = True
     cfg.storage.sqlite_path = str(tmp_path / "state.db")
@@ -136,14 +134,12 @@ async def test_rules_cycle_sends_tracks_and_exits_on_premium(tmp_path: Path) -> 
     orch = TradingEngineOrchestrator(
         config=cfg,
         provider=provider,
-        scanner=SimpleNamespace(),  # type: ignore[arg-type]
-        graph=SimpleNamespace(),  # type: ignore[arg-type]
         risk_gate=RiskGate(cfg.risk, cfg.collateral, cfg.execution),
         risk_store=RiskStateStore(cfg.storage.sqlite_path),
         notifier=TelegramNotifier(cfg.telegram, bot_token="t", chat_id="1", client=client),
     )
 
-    res = await orch.run_decision_cycle(now_ist=NOW, render_charts=False)
+    res = await orch.run_decision_cycle(now_ist=NOW)
     strategies = {a.strategy for a in res.advisories}
     assert "SWING_CREDIT" in strategies, res.notes
     assert len(sent) == len(res.advisories)
@@ -153,12 +149,12 @@ async def test_rules_cycle_sends_tracks_and_exits_on_premium(tmp_path: Path) -> 
     assert swing.estimated_margin_inr > 0
 
     # a second cycle must not re-send the same books (duplicate lock + one-shot memory)
-    again = await orch.run_decision_cycle(now_ist=NOW + timedelta(minutes=15), render_charts=False)
+    again = await orch.run_decision_cycle(now_ist=NOW + timedelta(minutes=15))
     assert again.advisories == []
 
     # ...and a restarted daemon (fresh engine memory) does not either
     orch.rules_engine._day = None  # type: ignore[union-attr]
-    again = await orch.run_decision_cycle(now_ist=NOW + timedelta(minutes=30), render_charts=False)
+    again = await orch.run_decision_cycle(now_ist=NOW + timedelta(minutes=30))
     assert again.advisories == []
 
     # Missing today's spot must not suppress premium exits; no spot stop is inferred
@@ -195,7 +191,7 @@ async def test_rules_cycle_sends_tracks_and_exits_on_premium(tmp_path: Path) -> 
     await restarted.check_advisory_alerts(nxt + timedelta(seconds=30))
     assert len(sent) == n_before + len(alerts)
     assert not restarted.advisory_tracker.pending_alerts()
-    blocked = await restarted.run_decision_cycle(nxt, render_charts=False)
+    blocked = await restarted.run_decision_cycle(nxt)
     assert not blocked.advisories and "unresolved" in blocked.notes[0]
     # Even a premium target is not a realized win; actual NET broker P&L decides.
     for alert in alerts:
@@ -216,15 +212,12 @@ async def test_stop_on_a_later_day_survives_day_roll_for_checklist_c4(tmp_path: 
     from ai_automator.interfaces.telegram import StrategyAdvisory
 
     cfg = AppConfig()
-    cfg.runtime.decision_engine = "rules"
     cfg.storage.sqlite_path = str(tmp_path / "s.db")
     cfg.storage.events_path = str(tmp_path / "none.yaml")
     provider = FakeUpstox()
     orch = TradingEngineOrchestrator(
         config=cfg,
         provider=provider,
-        scanner=SimpleNamespace(),  # type: ignore[arg-type]
-        graph=SimpleNamespace(),  # type: ignore[arg-type]
         risk_gate=RiskGate(cfg.risk, cfg.collateral, cfg.execution),
         risk_store=RiskStateStore(cfg.storage.sqlite_path),
     )
@@ -262,7 +255,6 @@ def _rules_orch(tmp_path: Path, sent: list[str], **risk) -> TradingEngineOrchest
     cfg = AppConfig()
     cfg.upstox.paper_cash_inr = 400_000
     cfg.upstox.paper_collateral_inr = 0
-    cfg.runtime.decision_engine = "rules"
     cfg.runtime.rules_symbols = ["NIFTY"]
     cfg.telegram.enabled = True
     cfg.storage.sqlite_path = str(tmp_path / "state.db")
@@ -284,8 +276,6 @@ def _rules_orch(tmp_path: Path, sent: list[str], **risk) -> TradingEngineOrchest
     return TradingEngineOrchestrator(
         config=cfg,
         provider=FakeUpstox(),
-        scanner=SimpleNamespace(),  # type: ignore[arg-type]
-        graph=SimpleNamespace(),  # type: ignore[arg-type]
         risk_gate=RiskGate(cfg.risk, cfg.collateral, cfg.execution),
         risk_store=RiskStateStore(cfg.storage.sqlite_path),
         notifier=TelegramNotifier(cfg.telegram, bot_token="t", chat_id="1", client=client),
@@ -299,13 +289,13 @@ async def test_positional_entry_alert_suppressed_past_wall_clock_cutoff(tmp_path
     orch.config.runtime.positional_entry_send_cutoff_ist = "15:22"
     # a late cycle: decided as of its slot (NOW), but the real clock is 15:25
     orch.wall_clock = lambda: NOW.replace(hour=15, minute=25)
-    res = await orch.run_decision_cycle(now_ist=NOW, render_charts=False)
+    res = await orch.run_decision_cycle(now_ist=NOW)
     assert res.advisories == [] and sent == []
     assert any("suppressed (past 15:22 cutoff)" in n for n in res.notes), res.notes
     assert orch.advisory_tracker.get_open_tracked() == []  # not tracked, not marked fired
     # in time: the same setup is sent
     orch.wall_clock = lambda: NOW
-    res = await orch.run_decision_cycle(now_ist=NOW, render_charts=False)
+    res = await orch.run_decision_cycle(now_ist=NOW)
     assert "SWING_CREDIT" in {a.strategy for a in res.advisories}
     assert len(sent) == len(res.advisories)
 
@@ -314,7 +304,7 @@ async def test_positional_entry_alert_suppressed_past_wall_clock_cutoff(tmp_path
 async def test_swing_window_from_1515_rejects_an_earlier_positional_entry(tmp_path: Path) -> None:
     sent: list[str] = []
     orch = _rules_orch(tmp_path, sent, swing_entry_start_ist="15:15")
-    res = await orch.run_decision_cycle(now_ist=NOW, render_charts=False)  # 14:45
+    res = await orch.run_decision_cycle(now_ist=NOW)  # 14:45
     assert res.advisories == [] and sent == []
     assert any("outside swing entry window 15:15-15:20" in n for n in res.notes), res.notes
 
@@ -330,12 +320,12 @@ async def test_uncertain_entry_is_reserved_before_send_and_not_replayed(tmp_path
         raise httpx.ReadTimeout("response lost")
 
     monkeypatch.setattr(orch.notifier, "send_strategy_advisory", timeout_after_accept)
-    result = await orch.run_decision_cycle(NOW, render_charts=False)
+    result = await orch.run_decision_cycle(NOW)
     assert not result.advisories and len(sent) == 1
     (reserved,) = orch.advisory_tracker.get_open_tracked()
     assert reserved.advisory_id == sent[0] and reserved.status == "ENTRY_UNCONFIRMED"
     restarted = _rules_orch(tmp_path, sent)
-    result = await restarted.run_decision_cycle(NOW, render_charts=False)
+    result = await restarted.run_decision_cycle(NOW)
     assert not result.advisories and len(sent) == 1
     restarted.wall_clock = lambda: NOW
     # Only after checking broker and confirming no fill can the reservation be released.
@@ -366,7 +356,7 @@ async def test_selected_leg_liquidity_is_not_bypassed(tmp_path, bad, monkeypatch
         )
 
     monkeypatch.setattr(orch.provider, "get_option_chain", illiquid)
-    result = await orch.run_decision_cycle(NOW, render_charts=False)
+    result = await orch.run_decision_cycle(NOW)
     assert not result.advisories and not sent
     assert any("liquidity" in n for n in result.notes)
     await orch.notifier.close()
@@ -422,13 +412,13 @@ async def test_unmarked_or_losing_open_book_cannot_evade_loss_guard(tmp_path):
     sent = []
     orch = _rules_orch(tmp_path, sent)
     orch.advisory_tracker.record_advisory(_midcp_advisory(approved_lots=10), 14514.8)
-    result = await orch.run_decision_cycle(NOW, render_charts=False)
+    result = await orch.run_decision_cycle(NOW)
     assert not sent and "missing executable" in result.notes[0]
     orch.provider.quotes = {
         MIDCP_LEGS[0]["symbol"]: QuoteTick(symbol="long", bid=300, ask=301, ltp=300),
         MIDCP_LEGS[1]["symbol"]: QuoteTick(symbol="short", bid=250, ask=251, ltp=250),
     }
-    result = await orch.run_decision_cycle(NOW, render_charts=False)
+    result = await orch.run_decision_cycle(NOW)
     # Debit 98.70 -> close value 49: -49.70 * 120 * 10 = -59,640, not zero or spot R.
     state = orch.risk_store.load_daily_state(NOW.date())
     assert state.advisory_unrealized_pnl_inr == -59_640 and state.realized_pnl_inr == 0
@@ -460,7 +450,64 @@ async def test_selected_leg_floors_are_in_lots(tmp_path, monkeypatch, oi, volume
         )
 
     monkeypatch.setattr(orch.provider, "get_option_chain", thin)
-    result = await orch.run_decision_cycle(NOW, render_charts=False)
+    result = await orch.run_decision_cycle(NOW)
     assert bool(result.advisories) is accepted
     assert any("liquidity" in n for n in result.notes) is not accepted
     await orch.notifier.close()
+
+
+@pytest.mark.asyncio
+async def test_naked_strangle_with_unmarkable_legs_warns_once(tmp_path: Path) -> None:
+    """FAR_STRANGLE has no spot stop: when its legs can't be marked for ~5 minutes the
+    trader is told once that the premium stop is not being checked."""
+    from ai_automator.runtime.orchestrator import BLIND_PREMIUM_CHECKS
+    from tests.test_live_alerting_fixes import _credit_advisory
+
+    sent: list[str] = []
+    orch = _rules_orch(tmp_path, sent)
+    legs = [
+        {"symbol": f"NIFTY {k} {t}", "side": "SELL", "option_type": t, "strike": float(k),
+         "bid": 10.0, "ask": 10.5, "lot_size": 65}
+        for k, t in ((22800, "PE"), (25200, "CE"))
+    ]  # fmt: skip
+    orch.advisory_tracker.record_advisory(
+        _credit_advisory(
+            regime="FAR_STRANGLE",
+            strategy="FAR_STRANGLE",
+            action="SHORT_STRANGLE",
+            direction="NEUTRAL",
+            invalidation_low=None,
+            legs=legs,
+            entry_credit=20.0,
+            premium_target_pct=None,
+            premium_stop_mult=2.0,
+            exit_days_before_expiry=0,
+            max_hold_days=10,
+        ),
+        24_000,
+    )
+
+    async def down(symbols):
+        raise RuntimeError("quotes endpoint 503")
+
+    orch.provider.get_quotes = down
+    for k in range(BLIND_PREMIUM_CHECKS + 5):
+        await orch.check_advisory_alerts(NOW + timedelta(seconds=30 * k))
+    blind = [t for t in sent if "MONITORING BLIND" in t]
+    assert len(blind) == 1 and "FAR" in blind[0]
+    await orch.notifier.close()
+
+
+@pytest.mark.asyncio
+async def test_pause_survives_a_restart(tmp_path: Path) -> None:
+    sent: list[str] = []
+    orch = _rules_orch(tmp_path, sent)
+    orch.paused_entries = True
+    await orch.notifier.close()
+    restarted = _rules_orch(tmp_path, sent)  # same state.db
+    assert restarted.paused_entries is True
+    res = await restarted.run_decision_cycle(NOW)
+    assert res.advisories == [] and "paused" in res.notes[0]
+    restarted.paused_entries = False
+    assert _rules_orch(tmp_path, sent).paused_entries is False
+    await restarted.notifier.close()

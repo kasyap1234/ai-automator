@@ -1,5 +1,8 @@
 """Stress test: fire credit-structure stops intraday, as the live tracker does.
 
+Covers credit spreads, condors and the naked short strangle (FAR_STRANGLE, premium stop
+only).
+
 The daily backtest sees only the 09:15 and 15:15 snapshots, but live
 (`advisory_tracker.evaluate_live_alerts`) checks the short-strike breach and the premium stop
 every 30 s. A spread that spikes through its stop at noon and recovers by the close is a loss
@@ -29,7 +32,8 @@ from datetime import date
 from ai_automator.backtest.daily_market import bs_price, implied_vol
 from ai_automator.execution_models import OptionType, OrderSide
 
-CREDIT_STRUCTURES = {"iron_condor", "credit_spread"}
+# short_strangle (FAR_STRANGLE): premium stop only, no strike breach, no max-loss cap
+CREDIT_STRUCTURES = {"iron_condor", "credit_spread", "short_strangle"}
 _T_INTRADAY = 0.15  # days of life left at a midday trigger, beyond whole days to expiry
 _T_CLOSE = 0.01  # matches DailyMarket's close-snapshot time to expiry
 
@@ -148,7 +152,7 @@ def intraday_stop_prices(
                 p if lg.side == OrderSide.SELL else -p
                 for lg, (p, _t) in zip(legs, out.values(), strict=True)
             )
-            cap = _width(legs)
+            cap = _width(legs)  # 0 for a naked strangle: nothing to cap at
             if cap > 0 and cost > cap:  # never worse than the defined max loss
                 scale = cap / cost
                 out = {s: (p * scale, t) for s, (p, t) in out.items()}

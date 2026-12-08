@@ -11,12 +11,11 @@ from ai_automator.config import AppConfig, CollateralConfig, RiskConfig, load_co
 def test_load_default_settings_yaml() -> None:
     cfg = load_config("config/settings.yaml")
     assert cfg.upstox.base_url == "https://api.upstox.com"
-    assert cfg.runtime.enable_final_synthesis is True
+    assert cfg.runtime.rules_symbols == ["NIFTY", "BANKNIFTY"]
     assert cfg.collateral.liquidbees_pct == pytest.approx(0.70)
     assert cfg.collateral.niftybees_pct == pytest.approx(0.30)
     assert cfg.risk.max_risk_per_trade_pct == 7.0
     assert cfg.risk.max_daily_drawdown_pct == 10.5
-    assert cfg.llm.trader.backend == "codex_cli"
 
 
 def test_collateral_weights_must_sum_to_one() -> None:
@@ -34,4 +33,4 @@ def test_invalid_time_windows_rejected() -> None:
 
 def test_default_app_config_valid() -> None:
     cfg = AppConfig()
-    assert cfg.scanner.top_n_candidates == 5
+    assert cfg.runtime.rules_strategies is None

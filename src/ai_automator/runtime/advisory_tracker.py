@@ -1,4 +1,4 @@
-"""SQLite-backed tracker for Telegram strategy advisories: exit/trail alerts & EOD scorecard."""
+"""SQLite-backed tracker for Telegram strategy advisories: entries, exit alerts, /closed P&L."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import json
 import math
 import sqlite3
 from collections.abc import Callable
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any
 
@@ -131,7 +131,7 @@ class AdvisoryAlert(BaseModel):
 
 
 class AdvisoryTracker:
-    """Tracks emitted advisories, sends live SL/Trail/Target alerts, and builds AI scorecards."""
+    """Tracks emitted advisories, raises live stop/target/time exit alerts, records P&L."""
 
     def __init__(self, sqlite_path: str | Path) -> None:
         self.db_path = Path(sqlite_path)
@@ -867,76 +867,3 @@ class AdvisoryTracker:
                 (today.isoformat(),),
             ).fetchone()
             return int(row[0])
-
-    def get_recent_scorecard(
-        self,
-        as_of_date: date,
-        lookback_days: int = 10,
-    ) -> dict[str, Any]:
-        """Build a compact rolling performance scorecard to calibrate AI #1 and AI #2."""
-        since = (as_of_date - timedelta(days=lookback_days)).isoformat()
-        with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT * FROM tracked_advisories
-                WHERE status = 'CLOSED'
-                  AND verdict_label = 'TAKE_TRADE'
-                  AND outcome != ''
-                  AND confirmed_pnl_inr IS NOT NULL
-                  AND trading_date >= ?
-                ORDER BY advisory_id DESC
-                LIMIT 50
-                """,
-                (since,),
-            ).fetchall()
-
-        if not rows:
-            return {}
-
-        wins = sum(1 for r in rows if r["outcome"] == "WIN")
-        losses = sum(1 for r in rows if r["outcome"] == "LOSS")
-        total = len(rows)
-        avg_r = round(sum(float(r["estimated_r"]) for r in rows) / total, 2)
-
-        by_action: dict[str, dict[str, Any]] = {}
-        by_regime: dict[str, dict[str, Any]] = {}
-        for r in rows:
-            act = str(r["action"])
-            reg = str(r["regime"])
-            for bucket, key in ((by_action, act), (by_regime, reg)):
-                stat = bucket.setdefault(key, {"trades": 0, "wins": 0, "sum_r": 0.0})
-                stat["trades"] += 1
-                if r["outcome"] == "WIN":
-                    stat["wins"] += 1
-                stat["sum_r"] += float(r["estimated_r"])
-
-        def _summarize(bucket: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-            return {
-                k: {
-                    "trades": v["trades"],
-                    "win_rate_pct": round((v["wins"] / v["trades"]) * 100.0, 1),
-                    "avg_r": round(v["sum_r"] / v["trades"], 2),
-                }
-                for k, v in bucket.items()
-            }
-
-        return {
-            "lookback_days": lookback_days,
-            "total_scored_trades": total,
-            "wins": wins,
-            "losses": losses,
-            "win_rate_pct": round((wins / total) * 100.0, 1),
-            "avg_r": avg_r,
-            "by_action": _summarize(by_action),
-            "by_regime": _summarize(by_regime),
-            "recent_5": [
-                {
-                    "date": r["trading_date"],
-                    "symbol": r["underlying"],
-                    "action": r["action"],
-                    "outcome": r["outcome"],
-                    "est_r": r["estimated_r"],
-                }
-                for r in rows[:5]
-            ],
-        }

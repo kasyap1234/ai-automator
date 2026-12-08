@@ -7,7 +7,6 @@ import json
 import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -26,7 +25,6 @@ from ai_automator.runtime.shadow import shadow_report
 
 def _orch(tmp_path: Path, sent: list[str], books: list[dict]) -> TradingEngineOrchestrator:
     cfg = AppConfig()
-    cfg.runtime.decision_engine = "rules"
     cfg.runtime.rules_symbols = ["NIFTY"]
     cfg.runtime.rules_strategies = ["SWING_CREDIT"]
     cfg.runtime.shadow_books = [ShadowBookConfig(**b) for b in books]
@@ -49,8 +47,6 @@ def _orch(tmp_path: Path, sent: list[str], books: list[dict]) -> TradingEngineOr
     return TradingEngineOrchestrator(
         config=cfg,
         provider=FakeUpstox(),
-        scanner=SimpleNamespace(),  # type: ignore[arg-type]
-        graph=SimpleNamespace(),  # type: ignore[arg-type]
         risk_gate=RiskGate(cfg.risk, cfg.collateral, cfg.execution),
         risk_store=RiskStateStore(cfg.storage.sqlite_path),
         notifier=TelegramNotifier(cfg.telegram, bot_token="t", chat_id="1", client=client),
@@ -75,7 +71,7 @@ BOOKS = [
 async def test_shadow_book_enters_and_exits_silently(tmp_path: Path) -> None:
     sent: list[str] = []
     orch = _orch(tmp_path, sent, BOOKS)
-    res = await orch.run_decision_cycle(now_ist=NOW, render_charts=False)
+    res = await orch.run_decision_cycle(now_ist=NOW)
 
     # live is unchanged: one SWING_CREDIT alert, one Telegram message, one tracked trade
     assert [a.strategy for a in res.advisories] == ["SWING_CREDIT"]
@@ -93,7 +89,7 @@ async def test_shadow_book_enters_and_exits_silently(tmp_path: Path) -> None:
     assert _rows(never_db, "SELECT COUNT(*) FROM shadow_signals") == [(0,)]
 
     # the next cycle neither re-enters the shadow book nor alerts again
-    again = await orch.run_decision_cycle(now_ist=NOW + timedelta(minutes=15), render_charts=False)
+    again = await orch.run_decision_cycle(now_ist=NOW + timedelta(minutes=15))
     assert again.advisories == [] and len(sent) == 1
     assert len(_rows(copy_db, "SELECT * FROM tracked_advisories")) == 1
 
@@ -135,7 +131,7 @@ async def test_shadow_failures_never_touch_the_live_book(tmp_path: Path) -> None
         raise sqlite3.OperationalError("disk full")
 
     book.tracker.record_advisory = boom  # type: ignore[method-assign]
-    res = await orch.run_decision_cycle(now_ist=NOW, render_charts=False)
+    res = await orch.run_decision_cycle(now_ist=NOW)
     assert [a.strategy for a in res.advisories] == ["SWING_CREDIT"] and len(sent) == 1
 
     async def broken_exits(now, spots):
@@ -169,9 +165,23 @@ async def test_shadow_respects_the_live_positional_send_cutoff(tmp_path: Path) -
     orch = _orch(tmp_path, sent, BOOKS[:1])
     orch.config.runtime.positional_entry_send_cutoff_ist = "15:22"
     orch.wall_clock = lambda: NOW.replace(hour=15, minute=25)  # a slow, late cycle
-    res = await orch.run_decision_cycle(now_ist=NOW, render_charts=False)
+    res = await orch.run_decision_cycle(now_ist=NOW)
     assert res.advisories == [] and sent == []
     db = tmp_path / "shadow" / "SC_COPY.db"
     assert _rows(db, "SELECT COUNT(*) FROM tracked_advisories") == [(0,)]
     assert _rows(db, "SELECT status, reason FROM shadow_signals") == [("GATE", "past 15:22 cutoff")]
+    await orch.notifier.close()
+
+
+@pytest.mark.asyncio
+async def test_shadow_books_still_score_while_live_is_paused(tmp_path: Path) -> None:
+    sent: list[str] = []
+    orch = _orch(tmp_path, sent, BOOKS)
+    orch.paused_entries = True
+    res = await orch.run_decision_cycle(now_ist=NOW)
+    assert res.advisories == [] and sent == []  # live sends nothing
+    assert res.notes[0] == "Advisory cycles paused by operator"
+    assert any(n.startswith("shadow SC_COPY: NIFTY SWING_CREDIT") for n in res.notes)
+    copy_db = tmp_path / "shadow" / "SC_COPY.db"
+    assert _rows(copy_db, "SELECT status, same_as_live FROM shadow_signals") == [("OPENED", 0)]
     await orch.notifier.close()

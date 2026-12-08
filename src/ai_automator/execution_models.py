@@ -1,4 +1,4 @@
-"""Domain models for trade plans, risk verdicts, order execution, and reconciliation."""
+"""Domain models for trade plans, positions, risk state and risk verdicts."""
 
 from __future__ import annotations
 
@@ -33,31 +33,10 @@ class OrderSide(StrEnum):
     SELL = "SELL"
 
 
-class OrderPriceType(StrEnum):
-    LIMIT = "LIMIT"
-    MARKET = "MARKET"
-
-
-class OrderState(StrEnum):
-    PENDING = "PENDING"
-    OPEN = "OPEN"
-    PARTIAL = "PARTIAL"
-    COMPLETE = "COMPLETE"
-    CANCELLED = "CANCELLED"
-    REJECTED = "REJECTED"
-
-
 class PositionDirection(StrEnum):
     BULLISH = "BULLISH"
     BEARISH = "BEARISH"
     NEUTRAL = "NEUTRAL"
-
-
-class ManagementActionType(StrEnum):
-    TIGHTEN_STOP = "TIGHTEN_STOP"
-    PARTIAL_BOOK = "PARTIAL_BOOK"
-    EARLY_EXIT = "EARLY_EXIT"
-    MORPH_POSITION = "MORPH_POSITION"
 
 
 class TradeLeg(BaseModel):
@@ -174,119 +153,9 @@ class RiskVerdict(BaseModel):
     size_multiplier_applied: float = 1.0
 
 
-class OrderRequest(BaseModel):
-    symbol: str
-    exchange: Literal["NFO", "BFO"] = "NFO"
-    side: OrderSide
-    quantity: int = Field(gt=0)
-    price_type: OrderPriceType = OrderPriceType.LIMIT
-    price: float = Field(default=0.0, ge=0)
-    product: Literal["MIS"] = "MIS"
-    market_protection_pct: float = Field(default=0.0, ge=0.0, le=10.0)
-    tag: str = ""
-
-
-class OrderAck(BaseModel):
-    order_id: str
-    status: OrderState
-    message: str = ""
-
-
-class OrderStatusSnapshot(BaseModel):
-    order_id: str
-    symbol: str
-    side: OrderSide
-    requested_qty: int
-    filled_qty: int
-    avg_price: float
-    status: OrderState
-    message: str = ""
-
-
 class QuoteTick(BaseModel):
     symbol: str
     bid: float = Field(ge=0)
     ask: float = Field(ge=0)
     ltp: float = Field(ge=0)
     tick_size: float = Field(default=0.05, gt=0)
-
-
-class BrokerPosition(BaseModel):
-    symbol: str
-    exchange: str = "NFO"
-    net_qty: int
-    avg_price: float = 0.0
-    product: str = "MIS"
-
-
-class LegExecutionResult(BaseModel):
-    symbol: str
-    side: OrderSide
-    requested_qty: int
-    filled_qty: int
-    avg_price: float
-    order_id: str = ""
-    attempts: int = 1
-    status: OrderState
-    message: str = ""
-
-
-class ExecutionReport(BaseModel):
-    plan_id: str
-    underlying: str
-    status: Literal["FILLED", "UNWOUND", "FAILED"]
-    timestamp: datetime
-    leg_results: list[LegExecutionResult] = Field(default_factory=list)
-    unwind_results: list[LegExecutionResult] = Field(default_factory=list)
-    realized_pnl_inr: float = 0.0
-    alert_message: str = ""
-
-
-class ExitSignal(BaseModel):
-    position_id: str
-    underlying: str
-    reason: str
-    urgent: bool
-    trigger_price: float | None = None
-    unrealized_pnl_inr: float = 0.0
-
-
-class ManagementAction(BaseModel):
-    position_id: str
-    action_type: ManagementActionType
-    new_invalidation_price_low: float | None = None
-    new_invalidation_price_high: float | None = None
-    new_max_loss_cap_inr: float | None = None
-    close_lots: int | None = None
-    add_legs: list[TradeLeg] = Field(default_factory=list)
-    close_leg_symbols: list[str] = Field(default_factory=list)
-    reason: str = ""
-
-
-class ManagementVerdict(BaseModel):
-    accepted: bool
-    reason: str
-    updated_invalidation_low: float | None = None
-    updated_invalidation_high: float | None = None
-    updated_max_loss_cap_inr: float | None = None
-    close_lots: int | None = None
-    updated_legs: list[PositionLeg] | None = None
-
-
-class ReconciliationItem(BaseModel):
-    symbol: str
-    local_net_qty: int
-    broker_net_qty: int
-    status: Literal[
-        "MATCHED",
-        "QTY_MISMATCH",
-        "ORPHAN_ON_BROKER",
-        "CLOSED_EXTERNALLY",
-    ]
-    note: str = ""
-
-
-class ReconciliationReport(BaseModel):
-    timestamp: datetime
-    is_clean: bool
-    items: list[ReconciliationItem] = Field(default_factory=list)

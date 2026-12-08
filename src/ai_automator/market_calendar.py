@@ -33,7 +33,8 @@ _BUNDLED_HOLIDAYS = {
 }  # fmt: skip
 # Full-day NFO sessions on a weekend (the Diwali Muhurat evening session does not count:
 # no 15:00 exit check can run in it)
-_BUNDLED_SPECIAL = {date(2026, 2, 1)}
+# (Union Budget days: 2015-02-28 Sat, 2020-02-01 Sat, 2025-02-01 Sat, 2026-02-01 Sun)
+_BUNDLED_SPECIAL = {date(2015, 2, 28), date(2020, 2, 1), date(2025, 2, 1), date(2026, 2, 1)}
 _BUNDLED_YEARS = {2026}
 # NSE has closed on these in every published year (when they fall on a weekday)
 _FIXED_HOLIDAYS = {(1, 26), (5, 1), (8, 15), (10, 2), (12, 25)}
@@ -58,7 +59,8 @@ class TradingCalendar:
 
     def is_session(self, d: date) -> bool:
         if self._obs_range and self._obs_range[0] <= d <= self._obs_range[1]:
-            return d in self.observed
+            # a weekend session missing from the data still counted as a session live
+            return d in self.observed or d in self.special
         if d in self.special:
             return True
         if d.weekday() >= 5 or d in self.holidays:

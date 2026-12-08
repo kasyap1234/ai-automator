@@ -239,3 +239,36 @@ def test_alert_says_the_loss_is_not_capped():
     )
     text = format_strategy_advisory(adv)
     assert "NOT CAPPED" in text and "worst case at expiry" not in text
+
+
+def test_entry_counts_sessions_on_the_callers_calendar():
+    """A backtest counts sessions on the dataset's own days, so a movable holiday the live
+    holiday list doesn't know (older years) still shifts the entry a session earlier."""
+    p = PlaybookParams()
+    # Thursday, three weekdays before expiry, but one is a holiday: two sessions left
+    thu = ENTRY.replace(day=26)
+    ctx = _ctx(now=thu, expiry=EXP, dte=5, minutes_since_open=361, sessions_to_expiry=2)
+    assert _far_strangle(ctx, p) is not None
+    ctx = _ctx(now=ENTRY, expiry=EXP, dte=4, minutes_since_open=361, sessions_to_expiry=1)
+    assert _far_strangle(ctx, p) is None
+
+
+def test_daily_market_counts_sessions_on_its_own_days():
+    from ai_automator.market_calendar import TradingCalendar
+    from ai_automator.strategies.features import _sessions_to_expiry
+
+    days = {date(2024, 7, d) for d in (11, 12, 15, 16, 18)}  # 17th: Muharram, not in data
+    cal = TradingCalendar(observed=days)
+    # Monday 15th: Tue 16 + Thu 18 = two sessions to the Thursday expiry
+    assert _sessions_to_expiry(date(2024, 7, 15), date(2024, 7, 18), cal) == 2
+    assert _sessions_to_expiry(date(2024, 7, 15), None, cal) is None
+
+
+def test_config_rejects_unknown_strategy_names():
+    from ai_automator.config import RuntimeConfig
+
+    with pytest.raises(ValueError, match="FAR_STRANGEL"):
+        RuntimeConfig(rules_strategies=["SWING_CREDIT", "FAR_STRANGEL"])
+    with pytest.raises(ValueError, match="FAR_STRANGEL"):
+        RiskConfig(naked_strategies=["FAR_STRANGEL"])
+    assert RiskConfig(naked_strategies=["FAR_STRANGLE"]).naked_strategies == ["FAR_STRANGLE"]
