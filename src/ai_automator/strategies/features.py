@@ -7,7 +7,7 @@ provider and ``RecordedMarket.closed`` both guarantee this), so nothing here can
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import numpy as np
 import pandas as pd
@@ -75,6 +75,15 @@ REGIME_HIGH_VOL_PCTILE = 0.8  # top fifth of the last year's realised vol
 REGIME_TREND_ER = 0.3  # efficiency ratio above which the last month counts as trending
 
 
+def _sessions_to_expiry(today: date, expiry: date | None, calendar=None) -> int | None:
+    if expiry is None:
+        return None
+    from ai_automator.market_calendar import nse_calendar
+
+    cal = calendar or nse_calendar()
+    return cal.sessions_in(today + timedelta(days=1), expiry + timedelta(days=1))
+
+
 @dataclass(frozen=True)
 class MarketContext:
     symbol: str
@@ -124,6 +133,9 @@ class MarketContext:
     hv_pctile: float | None = None
     expiries: tuple = ()  # option expiries listed after today (ascending)
     expiry_ivs: tuple = ()  # ((expiry, ATM IV %), ...) for the expiries the chain carries
+    # sessions s with today < s <= expiry, from the caller's calendar (live: NSE holidays;
+    # backtest: the dataset's own days). None = not computed; the playbook falls back.
+    sessions_to_expiry: int | None = None
 
     def iv_for(self, expiry: date) -> float | None:
         """ATM IV of a specific expiry (term structure); None when the chain lacks it."""
@@ -333,5 +345,6 @@ def build_context(
         rs_vs_index=rs,
         expiries=exps_all,
         expiry_ivs=tuple(expiry_ivs),
+        sessions_to_expiry=_sessions_to_expiry(now.date(), expiry),
         **daily_regime_features(prior_d),
     )

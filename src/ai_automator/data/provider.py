@@ -30,7 +30,7 @@ def ensure_ist_datetime(value: datetime | str) -> datetime:
 
 
 class MarketDataProvider(ABC):
-    """Common async contract for OpenAlgo live data and Parquet replay data."""
+    """Common async contract for Upstox live data and Parquet replay data."""
 
     mode: str = "unknown"
 

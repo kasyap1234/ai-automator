@@ -19,6 +19,9 @@ from ai_automator.config import TelegramConfig
 
 logger = logging.getLogger(__name__)
 
+# transport errors raised before the request reached Telegram: safe to retry
+_NOT_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+
 _MD_SPECIAL = ("_", "*", "`", "[")
 
 
@@ -68,7 +71,7 @@ class StrategyAdvisory(BaseModel):
     risk_gate_reasons: list[str] = Field(default_factory=list)
     chart_path: str = ""
     product: str = "MIS"  # MIS intraday | NRML positional (held overnight)
-    strategy: str = ""  # rules-playbook strategy name (empty for AI advisories)
+    strategy: str = ""  # rules-playbook strategy name
     expiry: str | None = None  # ISO date of the option legs
     exit_plan: str = ""
     max_hold_days: int | None = None  # positional time exit (sessions since entry)
@@ -173,9 +176,7 @@ def _orders_block(advisory: StrategyAdvisory) -> list[str]:
             parts.append(f"at stop ~{_fmt_inr(advisory.est_pnl_at_stop_inr)}")
         if advisory.est_pnl_at_target_inr is not None:
             parts.append(f"at target ~{_fmt_inr(advisory.est_pnl_at_target_inr)}")
-        lines.append(
-            "*Est. P&L* (today, from leg deltas): " + _code(" | ".join(parts))
-        )
+        lines.append("*Est. P&L* (today, from leg deltas): " + _code(" | ".join(parts)))
     wide = quote_spread_pct(legs)
     if wide is not None and wide > 10.0:
         lines.append(
@@ -269,24 +270,8 @@ def format_strategy_advisory(advisory: StrategyAdvisory) -> str:
             lines.append(f"*Checklist:* {md_escape(advisory.counter_argument[:220])}")
         for flag in advisory.risk_flags:
             if flag.startswith("MIN_LOT"):
-                lines.append(
-                    "⚠️ *Sizing:* " + md_escape(flag.removeprefix("MIN_LOT: ")[:220])
-                )
+                lines.append("⚠️ *Sizing:* " + md_escape(flag.removeprefix("MIN_LOT: ")[:220]))
         return "\n".join(lines)
-    if advisory.initial_thesis:
-        lines.append(f"*AI #1 Initial Idea:* {md_escape(advisory.initial_thesis[:220])}")
-    if advisory.counter_argument:
-        flags = (
-            f" [Flags: {', '.join(advisory.risk_flags[:3])}]" if advisory.risk_flags else ""
-        )
-        lines.append(
-            f"*AI #2 Counter-Argument:* {md_escape(advisory.counter_argument[:220] + flags)}"
-        )
-    if advisory.rebuttal:
-        lines.append(f"*AI #1 Rebuttal:* {md_escape(advisory.rebuttal[:200])}")
-    if advisory.final_decision_rationale:
-        lines.append(f"*AI #1 Final Call:* {md_escape(advisory.final_decision_rationale[:240])}")
-
     return "\n".join(lines)
 
 
@@ -351,16 +336,24 @@ class TelegramNotifier(AlertNotifier):
     def _ready(self) -> bool:
         return bool(self.config.enabled and self.bot_token and self.chat_id)
 
-    async def _post(self, method: str, **kwargs: Any) -> httpx.Response:
-        """POST with retries on network errors, 429 (retry_after) and 5xx."""
+    async def _post(self, method: str, at_most_once: bool = False, **kwargs: Any) -> httpx.Response:
+        """POST with retries on network errors, 429 (retry_after) and 5xx.
+
+        ``at_most_once``: retry only when Telegram surely did not take the message (no
+        connection was made, or HTTP 429). A read timeout or a 5xx may come after Telegram
+        delivered it, so those raise instead of sending a second copy."""
         last_exc: Exception | None = None
         for attempt in range(self.max_attempts):
             try:
                 resp = await self._client.post(self._api_url(method), **kwargs)
             except httpx.HTTPError as exc:
+                if at_most_once and not isinstance(exc, _NOT_SENT_ERRORS):
+                    raise
                 last_exc = exc
                 await asyncio.sleep(self.retry_backoff_seconds * (attempt + 1))
                 continue
+            if at_most_once and resp.status_code >= 500:
+                resp.raise_for_status()
             if resp.status_code == 429 or resp.status_code >= 500:
                 retry_after = 0.0
                 try:
@@ -380,16 +373,22 @@ class TelegramNotifier(AlertNotifier):
         assert last_exc is not None
         raise last_exc
 
-    async def _send_text(self, text: str, parse_mode: str | None = "Markdown") -> None:
+    async def _send_text(
+        self, text: str, parse_mode: str | None = "Markdown", at_most_once: bool = False
+    ) -> None:
         """sendMessage; if Telegram rejects the Markdown (HTTP 400), resend as plain text."""
         text = text[:4000]
         payload: dict[str, Any] = {"chat_id": self.chat_id, "text": text}
         if parse_mode:
             payload["parse_mode"] = parse_mode
-        resp = await self._post("sendMessage", json=payload)
+        resp = await self._post("sendMessage", at_most_once=at_most_once, json=payload)
         if resp.status_code == 400 and parse_mode:
             logger.warning("Telegram rejected Markdown (%s); resending as plain text", resp.text)
-            resp = await self._post("sendMessage", json={"chat_id": self.chat_id, "text": text})
+            resp = await self._post(
+                "sendMessage",
+                at_most_once=at_most_once,
+                json={"chat_id": self.chat_id, "text": text},
+            )
         resp.raise_for_status()
 
     async def send_alert(self, title: str, body: str, urgent: bool = False) -> None:
@@ -423,7 +422,9 @@ class TelegramNotifier(AlertNotifier):
                 photo_resp.raise_for_status()
             except Exception as exc:  # the text advisory below is what matters
                 logger.warning("Telegram chart upload failed: %s", exc)
-        await self._send_text(text)
+        # an entry is sent at most once: if delivery is uncertain the orchestrator keeps it
+        # ENTRY_UNCONFIRMED and tells the operator, rather than risk a duplicate trade card
+        await self._send_text(text, at_most_once=True)
 
     async def handle_incoming(
         self,

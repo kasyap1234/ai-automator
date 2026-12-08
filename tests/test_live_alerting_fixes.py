@@ -387,3 +387,38 @@ def test_small_account_min_one_lot_within_hard_cap() -> None:
         _credit_advisory(risk_flags=[w for w in v.warnings if w.startswith("MIN_LOT")])
     )
     assert "Sizing:" in text
+
+
+@pytest.mark.asyncio
+async def test_entry_is_not_resent_after_a_read_timeout_but_alerts_retry():
+    """A read timeout may come after Telegram delivered the entry: raise (the orchestrator
+    marks it ENTRY_UNCONFIRMED) instead of sending a second trade card. Errors before any
+    connection was made, and alerts in general, are still retried."""
+    calls: list[str] = []
+    fail_with: list[Exception] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if fail_with:
+            raise fail_with.pop(0)
+        return httpx.Response(200, json={"ok": True})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    tg = TelegramNotifier(TelegramConfig(enabled=True), bot_token="t", chat_id="1", client=client)
+    tg.retry_backoff_seconds = 0.0
+
+    fail_with[:] = [httpx.ReadTimeout("lost reply")]
+    with pytest.raises(httpx.ReadTimeout):
+        await tg.send_strategy_advisory(_credit_advisory())
+    assert len(calls) == 1
+
+    calls.clear()
+    fail_with[:] = [httpx.ConnectError("no route")]
+    await tg.send_strategy_advisory(_credit_advisory())
+    assert len(calls) == 2
+
+    calls.clear()
+    fail_with[:] = [httpx.ReadTimeout("lost reply")]
+    await tg.send_alert("Exit", "close it", urgent=True)
+    assert len(calls) == 2
+    await client.aclose()

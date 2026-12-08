@@ -30,7 +30,7 @@ async def test_unconfirmed_entry_becomes_tracked_with_a_durable_notice(tmp_path,
         raise httpx.ReadTimeout("response lost")  # Telegram may have shown it anyway
 
     monkeypatch.setattr(orch.notifier, "send_strategy_advisory", timeout_after_accept)
-    await orch.run_decision_cycle(NOW, render_charts=False)
+    await orch.run_decision_cycle(NOW)
     (adv,) = orch.advisory_tracker.get_open_tracked()
     assert adv.status == "ENTRY_UNCONFIRMED"
     assert await orch._refresh_advisory_marks(NOW) is False  # blocks entries meanwhile

@@ -55,9 +55,6 @@ settings are unchanged by the operational-safety fixes.
   for buying hedges first, deposits/withdrawals, and fill/quantity reconciliation still
   require a verified account source or operator checks; nominal margin is not assurance
   that the broker will accept the basket.
-- The scorecard counts only confirmed-money outcomes, not spot-direction predictions
-  or exit instructions. Historical records without confirmed P&L are not relabeled as
-  actual wins/losses. Existing daily legacy +/-1 entries are not automatically repaired.
 
 ## Before activating an updated daemon
 

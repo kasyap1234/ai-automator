@@ -185,6 +185,11 @@ class UpstoxDataProvider(MarketDataProvider):
             rows = await self._load_instrument_rows()
         self._lot_sizes = {}
         self._lot_by_expiry = {}
+        # rebuilt from today's master so expired contracts don't pile up in a long-running
+        # daemon (chain fetches re-add what they return)
+        self._symbol_to_key = {}
+        self._key_to_symbol = {}
+        self._equity_keys = {}
 
         expiries_set: dict[str, set[date]] = {}
         futures_map: dict[str, list[tuple[date, str]]] = {}

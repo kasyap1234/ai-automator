@@ -52,7 +52,7 @@ async def test_a_book_can_use_its_own_leg_spread_cap(tmp_path: Path) -> None:
         {"name": "SC_TIGHT", "strategies": ["SWING_CREDIT"], "max_spread_pct": 0.01},
     ]
     orch = _orch(tmp_path, sent, books)
-    res = await orch.run_decision_cycle(now_ist=NOW, render_charts=False)
+    res = await orch.run_decision_cycle(now_ist=NOW)
     assert [a.strategy for a in res.advisories] == ["SWING_CREDIT"] and len(sent) == 1
     copy_db = tmp_path / "shadow" / "SC_COPY.db"
     tight_db = tmp_path / "shadow" / "SC_TIGHT.db"

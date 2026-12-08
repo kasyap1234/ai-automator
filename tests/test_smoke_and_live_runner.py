@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,41 +10,15 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from ai_automator.cli import main as cli_main
 from ai_automator.config import AppConfig
 from ai_automator.data.provider import IST
 from ai_automator.data.replay_provider import ParquetReplayProvider, ReplayClock
 from ai_automator.runtime.live_runner import (
     LiveSessionRecorderLoop,
     LiveTradingDaemon,
-    build_sample_smoke_recording,
     is_market_recording_window,
 )
-
-
-def test_cli_smoke_test_mock_end_to_end(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    rc = cli_main(
-        [
-            "smoke-test",
-            "--backend",
-            "mock",
-            "--work-dir",
-            str(tmp_path / "smoke_work"),
-        ]
-    )
-    assert rc == 0
-    captured = capsys.readouterr()
-    payload = json.loads(captured.out)
-    assert payload["decision_status"] == "PLAN_READY"
-    assert payload["research_calls"] == 1
-    assert payload["risk_approved"] is True
-    assert payload["approved_lots"] >= 1
-    assert payload["advisory_count"] == 1
-    assert payload["advisory_verdict"] == "TAKE_TRADE"
-    assert list((tmp_path / "smoke_work" / "charts").rglob("*.png"))
+from tests.sample_recording import build_sample_smoke_recording
 
 
 @pytest.mark.asyncio

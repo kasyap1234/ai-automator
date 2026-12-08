@@ -6,7 +6,7 @@ import sqlite3
 from datetime import date
 from pathlib import Path
 
-from ai_automator.execution_models import ActivePosition, DailyRiskState, ExecutionReport
+from ai_automator.execution_models import ActivePosition, DailyRiskState
 
 
 class RiskStateStore:
@@ -38,6 +38,11 @@ class RiskStateStore:
                     payload_json TEXT NOT NULL,
                     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
+                CREATE TABLE IF NOT EXISTS runtime_flags (
+                    name TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
                 CREATE TABLE IF NOT EXISTS execution_audit (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     plan_id TEXT NOT NULL,
@@ -47,6 +52,21 @@ class RiskStateStore:
                     payload_json TEXT NOT NULL
                 );
                 """
+            )
+
+    def get_flag(self, name: str, default: str | None = None) -> str | None:
+        """Operator state that must survive a restart (e.g. /pause)."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT value FROM runtime_flags WHERE name = ?", (name,)).fetchone()
+        return row["value"] if row else default
+
+    def set_flag(self, name: str, value: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO runtime_flags (name, value) VALUES (?, ?) "
+                "ON CONFLICT(name) DO UPDATE SET value = excluded.value, "
+                "updated_at = CURRENT_TIMESTAMP",
+                (name, value),
             )
 
     def load_daily_state(self, trading_date: date) -> DailyRiskState:
@@ -119,20 +139,4 @@ class RiskStateStore:
                 WHERE position_id = ?
                 """,
                 (pos.model_dump_json(), position_id),
-            )
-
-    def log_execution(self, report: ExecutionReport) -> None:
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO execution_audit (plan_id, underlying, status, timestamp, payload_json)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (
-                    report.plan_id,
-                    report.underlying,
-                    report.status,
-                    report.timestamp.isoformat(),
-                    report.model_dump_json(),
-                ),
             )

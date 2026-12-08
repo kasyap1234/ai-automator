@@ -23,6 +23,39 @@ import pandas as pd
 
 RAW_DIR = Path("data/nse_bhavcopy/raw")
 DATASET = Path("data/nse_bhavcopy/fo_daily.parquet")
+
+# Liquid NSE F&O stocks for the expanded rules universe (sector drives correlation caps).
+FNO_STOCK_SECTORS: dict[str, str] = {
+    "RELIANCE": "ENERGY",
+    "HDFCBANK": "BANKING",
+    "ICICIBANK": "BANKING",
+    "SBIN": "BANKING",
+    "AXISBANK": "BANKING",
+    "KOTAKBANK": "BANKING",
+    "BAJFINANCE": "FINANCIALS",
+    "INFY": "IT",
+    "TCS": "IT",
+    "HCLTECH": "IT",
+    "LT": "INFRA",
+    "BEL": "DEFENCE",
+    "ITC": "FMCG",
+    "HINDUNILVR": "FMCG",
+    "BHARTIARTL": "TELECOM",
+    "MARUTI": "AUTO",
+    "M&M": "AUTO",
+    "SUNPHARMA": "PHARMA",
+    "TATASTEEL": "METALS",
+    "ADANIENT": "CONGLOMERATE",
+}
+
+EXPANDED_UNIVERSE: list[str] = [
+    "NIFTY",
+    "BANKNIFTY",
+    "FINNIFTY",
+    "MIDCPNIFTY",
+    *FNO_STOCK_SECTORS,
+]
+
 _UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/120.0 Safari/537.36"
@@ -61,12 +94,20 @@ def bhavcopy_url(d: date, exchange: str = "NSE") -> str:
 
 
 def _weekdays(start: date, end: date) -> list[date]:
+    """Weekdays plus the full weekend sessions the calendar knows (Budget days)."""
+    from ai_automator.market_calendar import nse_calendar
+
+    special = nse_calendar().special
     out, d = [], start
     while d <= end:
-        if d.weekday() < 5:
+        if d.weekday() < 5 or d in special:
             out.append(d)
         d += timedelta(days=1)
     return out
+
+
+# NSE publishes a day's file in the evening (sometimes later): a 404 this recent is "not yet"
+_RECENT_DAYS = 4
 
 
 def download_range(
@@ -110,6 +151,9 @@ def download_range(
                     break
                 if r.status_code == 404 or (r.status_code == 200 and exchange != "NSE"):
                     # BSE answers a missing day with 200 + an HTML page
+                    if (date.today() - d).days < _RECENT_DAYS:
+                        stats["failed"] += 1  # not published yet: try again next run
+                        break
                     missing.add(key)
                     missing_path.write_text("\n".join(sorted(missing)))
                     stats["missing"] += 1
@@ -189,8 +233,6 @@ def build_dataset(
 
 
 def _main() -> None:
-    from ai_automator.data.upstox_backfill import EXPANDED_UNIVERSE
-
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
     dl = sub.add_parser("download")
@@ -209,8 +251,6 @@ def _main() -> None:
     elif args.cmd == "build-old":
         print(f"rows: {build_old_dataset()}", flush=True)
     elif args.cmd == "build-old-stocks":
-        from ai_automator.data.upstox_backfill import FNO_STOCK_SECTORS
-
         n = build_old_dataset(out_path=OLD_STOCK_DATASET, symbols=set(FNO_STOCK_SECTORS))
         print(f"rows: {n}", flush=True)
     else:

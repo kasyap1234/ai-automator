@@ -20,33 +20,9 @@ collateral:
 
 liquidity:
   max_bid_ask_spread_pct: 1.5
-  min_atm_oi: 50000
-  min_atm_volume: 1000
-  # Each selected leg of a rules entry, wings included, in lots of that index (the ATM
-  # floors above are scanner-only; on far monthly wings they blocked most monthly trades)
+  # Each selected leg of a rules entry, wings included, in lots of that index
   min_leg_oi_lots: 100
   min_leg_volume_lots: 10
-  min_option_ltp: 5.0
-  strike_window: 10  # menu must reach 8-10 strikes OTM for wider debit spreads
-  min_abs_delta: 0.15
-  max_abs_delta: 0.75
-
-expiry:
-  auto_roll_0dte: true
-  stock_monthly_roll_dte: 2
-
-scanner:
-  top_n_candidates: 10
-  timeframes: ["1d", "1h", "15m", "5m"]
-  pivot_left: 3
-  pivot_right: 3
-  atr_period: 14
-  rvol_period: 20
-  rvol_spike_threshold: 2.0
-  pillar_weights:
-    structure: 0.45
-    derivatives: 0.35
-    relative_strength: 0.20
 
 risk:
   max_risk_per_trade_pct: 7.0  # max-loss cap per trade at weight 1.0; strategies scale it (playbook size_scales)
@@ -82,7 +58,8 @@ risk:
   # Undefined-risk (naked) plans are allowed only for these strategies (user decision
   # 2026-12-05, docs/strategy-review-round3-2026-12-05.md). Sized on the premium-stop loss,
   # capped at the playbook's fs_max_lots (1), exempt from the crash cap above; the alert shows
-  # the loss on a crash_gap_pct gap past a short strike instead.
+  # the loss on a crash_gap_pct gap past a short strike instead. Shadow books use this gate
+  # too, so FAR_STRANGLE stays listed for FS_NIFTY / FS_SENSEX (it is no longer live).
   naked_strategies: ["FAR_STRANGLE"]
   crash_gap_pct: 10.0
   # Positional (NRML) entries only at the 15:15 decision slot, the time the daily backtest
@@ -95,36 +72,6 @@ risk:
 
 execution:
   market_protection_pct: 1.5
-  default_tick_size: 0.05
-  product: "MIS"
-
-llm:
-  screener:
-    backend: "codex_cli"
-    model: "gpt-5.6-luna"
-    reasoning_effort: "low"
-    timeout_seconds: 60.0
-  trader:
-    backend: "codex_cli"
-    model: "gpt-6-luna"
-    reasoning_effort: "medium"
-    timeout_seconds: 120.0
-  devils_advocate:
-    backend: "codex_cli"
-    model: "gpt-5.6-terra"
-    reasoning_effort: "medium"
-    timeout_seconds: 120.0
-  fallback:
-    backend: "litellm"
-    model: "gemini/gemini-2.5-flash"
-    daily_budget_inr: 50.0
-
-charts:
-  output_dir: "data/charts"
-  style: "nightclouds"
-  lookback_15m: 60
-  lookback_5m: 75
-  level_visibility_pct: 2.5
 
 storage:
   recordings_dir: "data/recordings"
@@ -132,8 +79,6 @@ storage:
   events_path: "config/events.yaml"
 
 runtime:
-  # "rules" = deterministic backtested playbook (no LLM calls). "ai" = LLM debate graph (off).
-  decision_engine: "rules"
   # 2026-12-02 review (docs/strategy-review-2026-12-02.md): FINNIFTY/MIDCPNIFTY monthly legs
   # almost never pass the live spread/OI checks (the backtest could not see that), and with
   # them dropped the current-rules return is about the same at lower drawdown.
@@ -142,17 +87,14 @@ runtime:
   # pricing: only SWING_CREDIT shows an edge. MONTHLY_CONDOR and MONTHLY_PUT had none,
   # PANIC_PUT's edge came mostly from 09:15 open-print take-profits, SWING_TREND's profit
   # came from a handful of trades. Re-add any of them only with forward evidence.
-  # FAR_STRANGLE (2026-12-05, user decision): naked far-OTM weekly NIFTY strangle, NIFTY only,
-  # 1 lot. Engine backtest with live parity, SWING_CREDIT + FAR_STRANGLE vs SWING_CREDIT alone:
-  # 2020-Jul24 12.2 vs 11.5 %/yr, Jul24-Nov26 10.7 vs 6.8 %/yr (max DD 3.8 vs 3.4%).
-  rules_strategies: ["SWING_CREDIT", "FAR_STRANGLE"]
+  # FAR_STRANGLE was live 2026-12-05 only, then moved to the FS_NIFTY shadow book (user
+  # decision 2026-12-05, docs/strategy-review-audit-2026-12-05.md): with the calendar/data
+  # fixes it made +0.4 %/yr (close-only) / -0.7 %/yr (intraday stops) in Jul24-Nov26, one
+  # real Budget-week gap (-38.6k on 1 lot) erasing two years of small wins.
+  rules_strategies: ["SWING_CREDIT"]
   # Save candles + option chains for rules_symbols every 5 min during market hours into
   # <recordings_dir>/live/<date>/ for later re-tests.
   record_sessions: true
-  enable_final_synthesis: true
-  bypass_screener: true
-  enable_live_context: true
-  enable_event_wakeups: true
   auto_track_advisories: true
   premarket_ping_ist: "08:55"
   # no positional ENTRY alert after this wall-clock time (too late to place 2-4 legs by hand
@@ -183,6 +125,8 @@ runtime:
     # live FAR_STRANGLE on SENSEX (Thursday expiry): the far-OTM overpricing found on NIFTY;
     # SENSEX bhavcopy prints are too poor to backtest it, so only live quotes can tell
     - {name: FS_SENSEX, strategies: [FAR_STRANGLE], symbols: [SENSEX], params: {fs_symbols: [SENSEX]}}
+    # the NIFTY FAR_STRANGLE taken off the live book on 2026-12-05 (same rules as it ran live)
+    - {name: FS_NIFTY, strategies: [FAR_STRANGLE]}
     # live SWING_CREDIT on FINNIFTY (monthly): weak pass in round 3 only with a 2.5% leg spread
     # cap (live: 1.5%), so this book uses 2.5%
     - {name: SC_FINNIFTY, strategies: [SWING_CREDIT], symbols: [FINNIFTY], max_spread_pct: 2.5}

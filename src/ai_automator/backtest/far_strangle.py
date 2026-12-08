@@ -130,8 +130,13 @@ def run(d, sym, k_em, stop_m, entry_tdte):
         busy_until = exp
         charges = sum(compute_leg_charges_inr(OrderSide.SELL, p, lot) for p in legs.values())
         charges += sum(compute_leg_charges_inr(OrderSide.BUY, exit_cost / 2, lot) for _ in legs)
+        # wings: bought at entry, sold at exit (charges before the P&L, so WING variants pay)
+        charges += sum(
+            compute_leg_charges_inr(OrderSide.BUY, p, lot)
+            + compute_leg_charges_inr(OrderSide.SELL, p, lot)
+            for p in wings.values()
+        )
         pnl = (credit - exit_cost) * lot - charges
-        charges += sum(2 * compute_leg_charges_inr(OrderSide.BUY, p, lot) for p in wings.values())
         margin = 0.12 * spot * lot if not wing_m else max(width * lot * 1.1, 1.0)
         trades.append(
             dict(

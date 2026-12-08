@@ -660,10 +660,12 @@ def _far_strangle(ctx: MarketContext, p: PlaybookParams) -> TradeIntent | None:
         return None
     if p.fs_min_iv is not None and ctx.atm_iv < p.fs_min_iv:
         return None
-    today = ctx.now.date()
-    sessions_left = nse_calendar().sessions_in(
-        today + timedelta(days=1), ctx.expiry + timedelta(days=1)
-    )
+    sessions_left = ctx.sessions_to_expiry
+    if sessions_left is None:
+        today = ctx.now.date()
+        sessions_left = nse_calendar().sessions_in(
+            today + timedelta(days=1), ctx.expiry + timedelta(days=1)
+        )
     if sessions_left != p.fs_sessions:
         return None
     em = ctx.spot * ctx.atm_iv / 100.0 * math.sqrt(ctx.dte / 365.0)

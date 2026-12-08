@@ -1,4 +1,4 @@
-"""Live market-hours daemon, live OpenAlgo session recorder, and offline smoke generator."""
+"""Live market-hours advisory daemon and live session recorder."""
 
 from __future__ import annotations
 
@@ -9,10 +9,8 @@ import os
 import time as _time
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
-from typing import Any
 
 import httpx
-import pandas as pd
 
 from ai_automator.config import AppConfig
 from ai_automator.data.provider import IST, MarketDataProvider
@@ -25,142 +23,11 @@ from ai_automator.market_calendar import (
     refresh_from_upstox,
 )
 from ai_automator.models import (
-    MarketBreadth,
-    OptionChainSnapshot,
-    OptionContract,
-    OptionType,
-    Timeframe,
     UnderlyingUniverseItem,
 )
 from ai_automator.runtime.orchestrator import INDEX_SYMBOLS, TradingEngineOrchestrator
 
 logger = logging.getLogger(__name__)
-
-
-def _build_smoke_candles(
-    start: datetime,
-    base: float,
-    step: float,
-    count: int,
-    step_min: int,
-) -> pd.DataFrame:
-    rows = []
-    for i in range(count):
-        close = base + i * step
-        rows.append(
-            {
-                "timestamp": start + timedelta(minutes=i * step_min),
-                "open": close - 0.5,
-                "high": close + 1.8,
-                "low": close - 1.8,
-                "close": close,
-                "volume": 25_000 + (i * 400 if i < count - 1 else 80_000),
-                "oi": 0,
-            }
-        )
-    return pd.DataFrame(rows).set_index("timestamp")
-
-
-def _build_smoke_chain(
-    underlying: str,
-    spot: float,
-    ts: datetime,
-    expiry: date,
-    spread_pct: float,
-    lot_size: int,
-) -> OptionChainSnapshot:
-    step = 50.0 if spot > 10000 else 20.0
-    atm = round(spot / step) * step
-    contracts = []
-    for offset in range(-5, 6):
-        strike = atm + offset * step
-        for opt in (OptionType.CE, OptionType.PE):
-            mid = max(25.0, 150.0 - abs(offset) * 14.0)
-            half = mid * (spread_pct / 200.0)
-            delta = 0.50 if offset == 0 else max(0.20, 0.50 - abs(offset) * 0.06)
-            if opt == OptionType.PE:
-                delta = -delta
-            contracts.append(
-                OptionContract(
-                    symbol=f"{underlying}_{int(strike)}_{opt.value}",
-                    underlying=underlying,
-                    expiry=expiry,
-                    strike=strike,
-                    option_type=opt,
-                    ltp=round(mid, 2),
-                    bid=round(mid - half, 2),
-                    ask=round(mid + half, 2),
-                    oi=220_000,
-                    oi_change=30_000,
-                    volume=20_000,
-                    iv=14.0,
-                    delta=delta,
-                    lot_size=lot_size,
-                )
-            )
-    return OptionChainSnapshot(
-        underlying=underlying,
-        spot_price=spot,
-        futures_price=spot + 15.0,
-        futures_oi=1_000_000,
-        futures_oi_change=90_000,
-        timestamp=ts,
-        expiry=expiry,
-        contracts=contracts,
-    )
-
-
-def build_sample_smoke_recording(target_dir: Path | str) -> tuple[Path, datetime]:
-    """Generate a self-contained multi-symbol F&O Parquet session for offline smoke testing."""
-    session_dir = Path(target_dir)
-    rec = SessionRecorder(session_dir)
-    universe = [
-        UnderlyingUniverseItem(
-            symbol="NIFTY", is_index=True, sector="INDEX", lot_size=25, has_weekly_expiry=True
-        ),
-        UnderlyingUniverseItem(symbol="RELIANCE", is_index=False, sector="ENERGY", lot_size=250),
-        UnderlyingUniverseItem(symbol="HDFCBANK", is_index=False, sector="BANKING", lot_size=550),
-        UnderlyingUniverseItem(symbol="TCS", is_index=False, sector="IT", lot_size=175),
-        UnderlyingUniverseItem(
-            symbol="ILLIQUID_MID", is_index=False, sector="CHEMICALS", lot_size=500
-        ),
-    ]
-    rec.record_universe(universe)
-
-    prev_15m = datetime(2026, 11, 25, 9, 15, tzinfo=IST)
-    today_15m = datetime(2026, 11, 26, 9, 15, tzinfo=IST)
-    as_of = today_15m + timedelta(minutes=15 * 14)  # 12:45 IST
-
-    specs = (
-        ("NIFTY", 23900.0, 6.0, 25, 0.4, date(2026, 12, 3)),
-        ("RELIANCE", 2900.0, 2.2, 250, 0.5, date(2026, 12, 31)),
-        ("HDFCBANK", 1720.0, 1.8, 550, 0.45, date(2026, 12, 31)),
-        ("TCS", 4120.0, 0.2, 175, 0.5, date(2026, 12, 31)),
-        ("ILLIQUID_MID", 1200.0, -1.2, 500, 3.8, date(2026, 12, 31)),
-    )
-    for sym, base, step, lot, spread, exp in specs:
-        prev_start = base - 25 * step if step > 0 else base + 25 * abs(step)
-        c15_prev = _build_smoke_candles(prev_15m, prev_start, step * 0.3, 10, 15)
-        c15_today = _build_smoke_candles(today_15m, base, step, 15, 15)
-        c15 = pd.concat([c15_prev, c15_today])
-        c5 = _build_smoke_candles(today_15m, base, step / 3.0, 43, 5)
-        c1d = _build_smoke_candles(
-            datetime(2026, 11, 19, 9, 15, tzinfo=IST),
-            base - 35 if step >= 0 else base + 35,
-            3.5 if step >= 0 else -2.5,
-            7,
-            1440,
-        )
-        rec.record_candles(sym, Timeframe.M15, c15)
-        rec.record_candles(sym, Timeframe.M5, c5)
-        rec.record_candles(sym, Timeframe.D1, c1d)
-
-        spot = float(c15_today["close"].iloc[-1])
-        rec.record_option_chain(_build_smoke_chain(sym, spot, as_of, exp, spread, lot))
-
-    rec.record_breadth(MarketBreadth(timestamp=as_of, india_vix=13.4))
-    rec.flush()
-    return session_dir, as_of
 
 
 def recording_window_end(d: date) -> time:
@@ -180,7 +47,7 @@ def is_market_recording_window(now_ist: datetime) -> bool:
 
 
 class LiveSessionRecorderLoop:
-    """Periodically captures live OpenAlgo F&O data into Parquet for Replay Mode."""
+    """Periodically captures live Upstox F&O data into Parquet for Replay Mode."""
 
     def __init__(
         self,
@@ -267,9 +134,7 @@ class LiveSessionRecorderLoop:
                         candles_saved += len(df)
                 except Exception as exc:
                     errors += 1
-                    logger.warning(
-                        "Failed fetching %s %s candles: %s", item.symbol, tf, exc
-                    )
+                    logger.warning("Failed fetching %s %s candles: %s", item.symbol, tf, exc)
             try:
                 expiries = await self.provider.get_available_expiries(item.symbol, as_of=ts)
             except Exception as exc:
@@ -339,7 +204,7 @@ class LiveSessionRecorderLoop:
                 logger.info("Recorded snapshot: %s", last)
             except Exception as exc:
                 logger.warning(
-                    "Recorder cycle failed (waiting for OpenAlgo/Upstox login?): %s",
+                    "Recorder cycle failed (waiting for Upstox login?): %s",
                     exc,
                 )
             taken += 1
@@ -353,7 +218,7 @@ class LiveSessionRecorderLoop:
 
 
 class LiveTradingDaemon:
-    """Continuous market-hours daemon coordinating Watchdog, Stops, AI, Telegram & EOD."""
+    """Market-hours daemon: watchdog, Telegram commands, exit checks, 15-minute decisions."""
 
     def __init__(
         self,
@@ -365,7 +230,6 @@ class LiveTradingDaemon:
         self.config = config
         self.telegram = telegram_notifier
         self._last_candle_slot: tuple[date, int, int] | None = None
-        self._last_early_trigger_slot: tuple[date, int, int] | None = None
         self._last_eod_date: date | None = None
         self._telegram_offset: int = 0
         self._startup_reconciled: bool = False
@@ -407,10 +271,9 @@ class LiveTradingDaemon:
         sh, sm = (int(x) for x in self.config.risk.entry_start_ist.split(":"))
         eh, em = (int(x) for x in self.config.risk.entry_end_ist.split(":"))
         end = time(eh, em)
-        if self.config.runtime.decision_engine == "rules":
-            # positional (NRML) playbook entries are decided near the close
-            wh, wm = (int(x) for x in self.config.risk.swing_entry_end_ist.split(":"))
-            end = max(end, time(wh, wm))
+        # positional (NRML) playbook entries are decided near the close
+        wh, wm = (int(x) for x in self.config.risk.swing_entry_end_ist.split(":"))
+        end = max(end, time(wh, wm))
         if not (time(sh, sm) <= t <= end):
             return False
         slot = (now_ist.date(), t.hour, t.minute)
@@ -443,9 +306,7 @@ class LiveTradingDaemon:
         url = f"https://api.telegram.org/bot{token}/getUpdates"
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.get(
-                    url, params={"offset": self._telegram_offset, "timeout": 1}
-                )
+                resp = await client.get(url, params={"offset": self._telegram_offset, "timeout": 1})
                 resp.raise_for_status()
                 updates = resp.json().get("result", [])
         except Exception:
@@ -474,7 +335,14 @@ class LiveTradingDaemon:
             msg = upd.get("message") or {}
             sent_at = float(msg.get("date") or 0) if msg else 0.0
             if sent_at and datetime.now(tz=IST).timestamp() - sent_at > 600:
-                continue  # queued while the daemon was down: never replay stale /pause etc.
+                # queued while the daemon was down: never replay stale /pause etc., but say
+                # so, or a /closed would be lost silently and its risk stay reserved
+                if msg and "text" in msg and self.telegram.is_authorized(msg["chat"]["id"]):
+                    await self.telegram.send_plain(
+                        f"Ignored a command sent while the daemon was down: "
+                        f"{msg['text'][:60]!r}. Send it again if it still applies."
+                    )
+                continue
             if msg and "text" in msg:
                 chat_id = msg["chat"]["id"]
                 reply = await self.telegram.handle_incoming(chat_id, msg["text"], handlers)
@@ -482,65 +350,6 @@ class LiveTradingDaemon:
                     logger.warning("Ignored Telegram command from unauthorised chat %s", chat_id)
                 else:
                     await self.telegram.send_plain(reply)
-
-    def _in_entry_window(self, now_ist: datetime) -> bool:
-        if not self._is_trading_day(now_ist):
-            return False
-        t = now_ist.timetz().replace(tzinfo=None)
-        sh, sm = (int(x) for x in self.config.risk.entry_start_ist.split(":"))
-        eh, em = (int(x) for x in self.config.risk.entry_end_ist.split(":"))
-        return time(sh, sm) <= t <= time(eh, em)
-
-    async def _check_early_event_wakeup(self, now_ist: datetime) -> bool:
-        """Fast 60s check for NIFTY/BANKNIFTY ORB/PDH/PDL break or RVOL spike between 15m bars.
-
-        AI engine only: the rules playbook was backtested on 15-minute decision closes, so
-        off-schedule decisions would be untested entries."""
-        if self.config.runtime.decision_engine == "rules":
-            return False
-        if not self.config.runtime.enable_event_wakeups or not self._in_entry_window(now_ist):
-            return False
-        t = now_ist.timetz().replace(tzinfo=None)
-        if t.minute % 15 == 0:
-            return False
-        bucket = (now_ist.date(), t.hour, (t.minute // 15) * 15)
-        if self._last_early_trigger_slot == bucket:
-            return False
-
-        from ai_automator.scanner.structure import analyze_mtf_structure
-
-        for sym in ("NIFTY", "BANKNIFTY"):
-            try:
-                df5 = await self.orchestrator.provider.get_candles(
-                    sym, "5m", limit=40, as_of=now_ist
-                )
-                df15 = await self.orchestrator.provider.get_candles(
-                    sym, "15m", limit=30, as_of=now_ist
-                )
-                df1d = await self.orchestrator.provider.get_candles(
-                    sym, "1d", limit=5, as_of=now_ist
-                )
-            except Exception:
-                continue
-            if df5.empty:
-                continue
-            struct = analyze_mtf_structure(
-                {"5m": df5, "15m": df15, "1d": df1d}, self.config.scanner
-            )
-            hot_triggers = {
-                "ORB_BREAKOUT_UP",
-                "ORB_BREAKOUT_DOWN",
-                "RVOL_SPIKE",
-                "BOS_BULL_15m",
-                "BOS_BEAR_15m",
-            }
-            if any(tr in hot_triggers for tr in struct.triggers):
-                self._last_early_trigger_slot = bucket
-                logger.info(
-                    "Early event wakeup triggered by %s (%s)", sym, ", ".join(struct.triggers)
-                )
-                return True
-        return False
 
     def _pause_entries(self) -> str:
         self.orchestrator.paused_entries = True
@@ -554,8 +363,8 @@ class LiveTradingDaemon:
         stop = stop_event or asyncio.Event()
         load_cache(self.HOLIDAY_CACHE)
         try:
-            await self.orchestrator.startup_check(datetime.now(tz=IST))
-            self._startup_reconciled = True
+            # False = feed ping failed: leave it for the deferred retry below
+            self._startup_reconciled = await self.orchestrator.startup_check(datetime.now(tz=IST))
         except Exception as exc:
             logger.warning(
                 "Initial startup check failed (Upstox feed not ready yet?); "
@@ -573,8 +382,9 @@ class LiveTradingDaemon:
                 logger.warning("Holiday calendar refresh failed: %s", exc)
             if not self._startup_reconciled and tick % 12 == 0:
                 try:
-                    if await self.orchestrator.provider.ping():
+                    if await self.orchestrator.provider.ping() and (
                         await self.orchestrator.startup_check(now_ist)
+                    ):
                         self._startup_reconciled = True
                         logger.info("Deferred startup feed check succeeded.")
                 except Exception as exc:
@@ -605,18 +415,10 @@ class LiveTradingDaemon:
                     decide_at.strftime("%H:%M"),
                     int((now_ist - decide_at).total_seconds()),
                 )
-            if not should_run_cycle and tick % 12 == 6:
-                try:
-                    should_run_cycle = await self._check_early_event_wakeup(now_ist)
-                except Exception as exc:
-                    logger.warning("Early event wakeup check failed: %s", exc)
-
             if should_run_cycle:
                 try:
                     t0 = _time.monotonic()
-                    res = await self.orchestrator.run_decision_cycle(
-                        now_ist=decide_at, render_charts=False
-                    )
+                    res = await self.orchestrator.run_decision_cycle(now_ist=decide_at)
                     logger.info(
                         "Decision cycle %s (%.0fs): %d advisory(ies) sent%s",
                         decide_at.strftime("%H:%M"),
@@ -632,7 +434,3 @@ class LiveTradingDaemon:
                 await asyncio.wait_for(stop.wait(), timeout=5.0)
             except TimeoutError:
                 continue
-
-
-def serialize_smoke_output(data: dict[str, Any]) -> str:
-    return json.dumps(data, indent=2, default=str)

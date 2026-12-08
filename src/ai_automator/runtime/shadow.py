@@ -152,20 +152,25 @@ class ShadowRunner:
         self.orch = orch
         root = Path(shadow_dir)
         live_liq = getattr(orch.rules_engine, "liquidity", None) or LiquidityConfig()
-        self.books = [
-            ShadowBook(
-                name=b.name,
-                params=replace(base_params, enabled=tuple(b.strategies), **b.params),
-                tracker=ShadowTracker(root / f"{b.name}.db"),
-                symbols=tuple(s.upper() for s in b.symbols) if b.symbols else None,
-                liquidity=(
-                    live_liq.model_copy(update={"max_bid_ask_spread_pct": b.max_spread_pct})
-                    if b.max_spread_pct
-                    else None
-                ),
-            )
-            for b in books
-        ]
+        self.books: list[ShadowBook] = []
+        for b in books:
+            # a corrupt or unwritable book file must not stop the live daemon starting
+            try:
+                self.books.append(
+                    ShadowBook(
+                        name=b.name,
+                        params=replace(base_params, enabled=tuple(b.strategies), **b.params),
+                        tracker=ShadowTracker(root / f"{b.name}.db"),
+                        symbols=tuple(s.upper() for s in b.symbols) if b.symbols else None,
+                        liquidity=(
+                            live_liq.model_copy(update={"max_bid_ask_spread_pct": b.max_spread_pct})
+                            if b.max_spread_pct
+                            else None
+                        ),
+                    )
+                )
+            except Exception as exc:
+                logger.error("Shadow book %s disabled: %s", b.name, exc)
 
     async def run_cycle(self, now: datetime) -> list[str]:
         """Score this cycle's rules inputs for every book; return notes on entries. Live

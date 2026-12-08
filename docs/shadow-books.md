@@ -31,6 +31,7 @@ Nothing they do is sent to Telegram, and they cannot change the live book.
 | SC_NO_IV_FLOOR | SWING_CREDIT with no IV floor (live: IV >= 11) | Do the extra low-IV trades pay? |
 | SC_SENSEX | Live SWING_CREDIT on SENSEX (BSE weekly, Thursday expiry) | Is the backtest loss real, or BSE end-of-day data quality? |
 | FS_SENSEX | Live FAR_STRANGLE on SENSEX, 1 lot, entry 2 sessions before the Thursday expiry | Are far-OTM SENSEX weeklies overpriced like NIFTY's? SENSEX bhavcopy is too poor to backtest it |
+| FS_NIFTY | FAR_STRANGLE on NIFTY, 1 lot, as it ran live on 2026-12-05 (taken off the live book that day) | Does the far-OTM premium pay forward once gap weeks are counted? The fixed backtest says about zero (docs/strategy-review-audit-2026-12-05.md) |
 | SC_FINNIFTY | Live SWING_CREDIT on FINNIFTY (monthly), leg spread cap 2.5% (`max_spread_pct`; live 1.5%) | Does round 3's weak FINNIFTY pass hold on live quotes? |
 | EXPIRY_STRADDLE | NIFTY expiry day: sell the ATM straddle at 09:20, 30% stop per leg, out by 15:15 | Does the weak 1-minute result (docs/strategy-review-intraday-2026-12-05.md) hold on real bid/ask? |
 

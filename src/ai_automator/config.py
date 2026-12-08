@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from datetime import time
 from pathlib import Path
-from typing import Literal
 
 import yaml
 from pydantic import BaseModel, Field, model_validator
@@ -21,9 +20,7 @@ def _parse_hhmm(value: str) -> time:
 class UpstoxConfig(BaseModel):
     base_url: str = "https://api.upstox.com"
     access_token_env: str = "UPSTOX_ACCESS_TOKEN"
-    instruments_url: str = (
-        "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
-    )
+    instruments_url: str = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
     instruments_cache_path: str = "data/upstox_nse_instruments.json.gz"
     timeout_seconds: float = Field(default=20.0, gt=0)
     max_universe_symbols: int = Field(default=0, ge=0)
@@ -46,63 +43,18 @@ class CollateralConfig(BaseModel):
     def _validate_weights(self) -> CollateralConfig:
         total = self.liquidbees_pct + self.niftybees_pct
         if abs(total - 1.0) > 1e-6:
-            raise ValueError(
-                f"Collateral weights must sum to 1.0 (got {total:.4f})"
-            )
+            raise ValueError(f"Collateral weights must sum to 1.0 (got {total:.4f})")
         return self
 
 
 class LiquidityConfig(BaseModel):
     max_bid_ask_spread_pct: float = Field(default=1.5, gt=0.0, le=20.0)
-    min_atm_oi: int = Field(default=50_000, ge=0)
-    min_atm_volume: int = Field(default=1_000, ge=0)
     # Every selected leg of a rules entry (incl. protective wings), in lots of that index so
-    # one rule fits NIFTY (65) and MIDCPNIFTY (120). The ATM floors above are for the scanner;
-    # applied to far monthly wings they rejected nearly every BANKNIFTY/FINNIFTY/MIDCPNIFTY
-    # monthly leg. Round values (OI >= 20x a 5-lot order), not tuned on backtest returns.
+    # one rule fits NIFTY (65) and MIDCPNIFTY (120). (The old scanner's ATM OI/volume floors,
+    # applied to far monthly wings, rejected nearly every BANKNIFTY/FINNIFTY/MIDCPNIFTY
+    # monthly leg.) Round values (OI >= 20x a 5-lot order), not tuned on backtest returns.
     min_leg_oi_lots: int = Field(default=100, ge=0)
     min_leg_volume_lots: int = Field(default=10, ge=0)
-    min_option_ltp: float = Field(default=5.0, gt=0.0)
-    strike_window: int = Field(default=5, ge=1, le=20)
-    min_abs_delta: float = Field(default=0.15, ge=0.0, le=1.0)
-    max_abs_delta: float = Field(default=0.75, ge=0.0, le=1.0)
-
-    @model_validator(mode="after")
-    def _validate_delta_range(self) -> LiquidityConfig:
-        if self.min_abs_delta >= self.max_abs_delta:
-            raise ValueError("min_abs_delta must be strictly less than max_abs_delta")
-        return self
-
-
-class ExpiryConfig(BaseModel):
-    auto_roll_0dte: bool = True
-    stock_monthly_roll_dte: int = Field(default=2, ge=0, le=10)
-
-
-class PillarWeights(BaseModel):
-    structure: float = Field(default=0.45, ge=0.0, le=1.0)
-    derivatives: float = Field(default=0.35, ge=0.0, le=1.0)
-    relative_strength: float = Field(default=0.20, ge=0.0, le=1.0)
-
-    @model_validator(mode="after")
-    def _validate_sum(self) -> PillarWeights:
-        total = self.structure + self.derivatives + self.relative_strength
-        if abs(total - 1.0) > 1e-6:
-            raise ValueError(f"Pillar weights must sum to 1.0 (got {total:.4f})")
-        return self
-
-
-class ScannerConfig(BaseModel):
-    top_n_candidates: int = Field(default=5, ge=1, le=25)
-    timeframes: list[Literal["1d", "1h", "15m", "5m"]] = Field(
-        default_factory=lambda: ["1d", "1h", "15m", "5m"]
-    )
-    pivot_left: int = Field(default=3, ge=1, le=10)
-    pivot_right: int = Field(default=3, ge=1, le=10)
-    atr_period: int = Field(default=14, ge=2, le=50)
-    rvol_period: int = Field(default=20, ge=2, le=100)
-    rvol_spike_threshold: float = Field(default=2.0, gt=1.0)
-    pillar_weights: PillarWeights = Field(default_factory=PillarWeights)
 
 
 class RiskConfig(BaseModel):
@@ -146,6 +98,15 @@ class RiskConfig(BaseModel):
     naked_strategies: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
+    def _known_naked(self) -> RiskConfig:
+        from ai_automator.strategies.playbook import STRATEGIES
+
+        unknown = [s for s in self.naked_strategies if s not in STRATEGIES]
+        if unknown:
+            raise ValueError(f"naked_strategies {unknown} are not known strategies")
+        return self
+
+    @model_validator(mode="after")
     def _validate_windows(self) -> RiskConfig:
         start = _parse_hhmm(self.entry_start_ist)
         end = _parse_hhmm(self.entry_end_ist)
@@ -157,35 +118,6 @@ class RiskConfig(BaseModel):
         if self.max_risk_per_trade_pct > self.max_daily_drawdown_pct:
             raise ValueError("max_risk_per_trade_pct cannot exceed max_daily_drawdown_pct")
         return self
-
-
-class RoleModelConfig(BaseModel):
-    backend: Literal["codex_cli", "claude_sdk", "litellm"] = "codex_cli"
-    model: str = "gpt-5.2"
-    reasoning_effort: Literal["low", "medium", "high"] | None = None
-    timeout_seconds: float = Field(default=90.0, gt=5.0)
-
-
-class FallbackLLMConfig(RoleModelConfig):
-    backend: Literal["codex_cli", "claude_sdk", "litellm"] = "litellm"
-    model: str = "gemini/gemini-2.5-flash"
-    daily_budget_inr: float = Field(default=50.0, ge=0.0)
-
-
-class LLMConfig(BaseModel):
-    screener: RoleModelConfig = Field(default_factory=RoleModelConfig)
-    trader: RoleModelConfig = Field(default_factory=RoleModelConfig)
-    devils_advocate: RoleModelConfig = Field(default_factory=RoleModelConfig)
-    fallback: FallbackLLMConfig = Field(default_factory=FallbackLLMConfig)
-    enable_fallback: bool = True
-
-
-class ChartsConfig(BaseModel):
-    output_dir: str = "data/charts"
-    style: str = "nightclouds"
-    lookback_15m: int = Field(default=60, ge=10)
-    lookback_5m: int = Field(default=75, ge=10)
-    level_visibility_pct: float = Field(default=2.5, gt=0.1, le=20.0)
 
 
 class StorageConfig(BaseModel):
@@ -234,17 +166,11 @@ class ShadowBookConfig(BaseModel):
 
 
 class RuntimeConfig(BaseModel):
-    # "rules": deterministic multi-regime playbook (backtested); "ai": LLM debate graph
-    decision_engine: Literal["ai", "rules"] = "ai"
     rules_symbols: list[str] = Field(default_factory=lambda: ["NIFTY", "BANKNIFTY"])
     rules_strategies: list[str] | None = None  # None = playbook defaults
     # live daemon: also record rules_symbols candles + chains for later backtests
     record_sessions: bool = False
     record_interval_seconds: int = Field(default=300, ge=60, le=3600)
-    enable_final_synthesis: bool = True
-    bypass_screener: bool = False
-    enable_live_context: bool = True
-    enable_event_wakeups: bool = True
     auto_track_advisories: bool = True
     premarket_ping_ist: str = "08:55"
     # Wall-clock time after which positional (NRML) ENTRY alerts are not sent: a late cycle
@@ -259,8 +185,12 @@ class RuntimeConfig(BaseModel):
 
     @model_validator(mode="after")
     def _no_backtest_only_live(self) -> RuntimeConfig:
-        from ai_automator.strategies.playbook import BACKTEST_ONLY
+        from ai_automator.strategies.playbook import BACKTEST_ONLY, STRATEGIES
 
+        # a typo would otherwise load and then raise KeyError in every decision cycle
+        unknown = [s for s in self.rules_strategies or [] if s not in STRATEGIES]
+        if unknown:
+            raise ValueError(f"rules_strategies {unknown} are not known strategies")
         offline = [s for s in self.rules_strategies or [] if s in BACKTEST_ONLY]
         if offline:
             raise ValueError(f"rules_strategies {offline} are backtest-only")
@@ -282,20 +212,14 @@ class TelegramConfig(BaseModel):
 
 class ExecutionConfig(BaseModel):
     market_protection_pct: float = Field(default=1.5, ge=0.5, le=5.0)
-    default_tick_size: float = Field(default=0.05, gt=0.0)
-    product: Literal["MIS"] = "MIS"
 
 
 class AppConfig(BaseModel):
     upstox: UpstoxConfig = Field(default_factory=UpstoxConfig)
     collateral: CollateralConfig = Field(default_factory=CollateralConfig)
     liquidity: LiquidityConfig = Field(default_factory=LiquidityConfig)
-    expiry: ExpiryConfig = Field(default_factory=ExpiryConfig)
-    scanner: ScannerConfig = Field(default_factory=ScannerConfig)
     risk: RiskConfig = Field(default_factory=RiskConfig)
     execution: ExecutionConfig = Field(default_factory=ExecutionConfig)
-    llm: LLMConfig = Field(default_factory=LLMConfig)
-    charts: ChartsConfig = Field(default_factory=ChartsConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
     telegram: TelegramConfig = Field(default_factory=TelegramConfig)
