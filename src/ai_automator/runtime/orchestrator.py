@@ -28,6 +28,7 @@ from ai_automator.interfaces.telegram import (
     StrategyAdvisory,
     entry_cash_per_unit,
     legs_quantity,
+    md_escape,
     net_delta_per_unit,
 )
 from ai_automator.market_calendar import fo_close_time
@@ -38,6 +39,7 @@ from ai_automator.runtime.advisory_tracker import (
     AdvisoryTracker,
     _leg_close_value,
     money_pnl,
+    settlement_pnl,
 )
 from ai_automator.runtime.watchdog import FeedWatchdog
 from ai_automator.strategies.live_engine import (
@@ -87,6 +89,10 @@ class TradingEngineOrchestrator:
         self.advisory_tracker = advisory_tracker or AdvisoryTracker(config.storage.sqlite_path)
         self._blind_spot_warned: set[tuple[date, str]] = set()
         self._premium_misses: dict[int, int] = {}
+        # why the last _refresh_advisory_marks blocked entries, and the trader notice state
+        self._entry_block_reasons: list[str] = []
+        self._entries_blocked_streak = 0
+        self._entries_block_warned: set[date] = set()
         params = PlaybookParams()
         if config.runtime.rules_strategies:
             from dataclasses import replace as _replace
@@ -228,21 +234,49 @@ class TradingEngineOrchestrator:
         Overnight loss is not reset at midnight; this is a loss guard, not daily-return data.
         """
         tracked = self.advisory_tracker.get_open_tracked()
+        self._entry_block_reasons = []
         # An entry whose delivery is unknown blocks entries until it is resolved to OPEN
         # (check_advisory_alerts, within a minute). EXIT_REQUESTED positions do not block:
         # their margin and loss stay reserved until /closed, as for any open position.
-        if any(a.status == "ENTRY_UNCONFIRMED" for a in tracked):
+        unconfirmed = [a for a in tracked if a.status == "ENTRY_UNCONFIRMED"]
+        if unconfirmed:
+            self._entry_block_reasons = [
+                f"#{a.advisory_id} {a.underlying}: entry delivery not yet confirmed"
+                for a in unconfirmed
+            ]
             return False
-        symbols = sorted({leg["symbol"] for a in tracked for leg in a.legs})
+        # Contracts past their expiry have no quotes any more. They are marked at their cash
+        # settlement (the index close on expiry day) instead of blocking entries forever.
+        today = now_ist.date()
+        expired = [a for a in tracked if a.expiry is not None and a.expiry < today]
+        expired_ids = {a.advisory_id for a in expired}
+        live = [a for a in tracked if a.advisory_id not in expired_ids]
+        symbols = sorted({leg["symbol"] for a in live for leg in a.legs})
         quotes = {}
         if symbols:
             try:
                 quotes = await self.provider.get_quotes(symbols)
             except Exception as exc:
                 logger.warning("Entry blocked: advisory marks unavailable: %s", exc)
+                self._entry_block_reasons = [f"option quotes unavailable ({exc})"]
                 return False
-        marks = [money_pnl(a.legs, a.approved_lots, quotes) for a in tracked]
-        if any(m is None for m in marks):
+        marks: list[tuple[float, float, float] | None] = []
+        missing: list[str] = []
+        for a in live:
+            m = money_pnl(a.legs, a.approved_lots, quotes)
+            if m is None:
+                missing.append(f"#{a.advisory_id} {a.underlying}: no usable quotes for its legs")
+            marks.append(m)
+        for a in expired:
+            close = await self._expiry_close(a.underlying, a.expiry, now_ist)
+            m = settlement_pnl(a.legs, a.approved_lots, close)
+            if m is None:
+                missing.append(
+                    f"#{a.advisory_id} {a.underlying}: expired {a.expiry}, no settlement close"
+                )
+            marks.append(m)
+        if missing:
+            self._entry_block_reasons = missing
             return False
         state = self.risk_store.load_daily_state(now_ist.date())
         state.advisory_unrealized_pnl_inr = sum(min(0.0, m[0]) for m in marks if m is not None)
@@ -393,6 +427,45 @@ class TradingEngineOrchestrator:
             except Exception as exc:
                 self._blind_spot_warned.discard(key)
                 logger.error("Blind-premium warning for #%s not delivered: %s", a.advisory_id, exc)
+
+    async def _expiry_close(
+        self, underlying: str, expiry: date | None, now_ist: datetime
+    ) -> float | None:
+        """The underlying's official close on ``expiry`` (a completed daily bar), or None."""
+        if expiry is None:
+            return None
+        try:
+            df = await self.provider.get_candles(underlying, "1d", limit=10, as_of=now_ist)
+        except Exception as exc:
+            logger.warning("Expiry close for %s %s unavailable: %s", underlying, expiry, exc)
+            return None
+        if df is None or df.empty:
+            return None
+        rows = df[df.index.date == expiry]
+        return float(rows["close"].iloc[-1]) if not rows.empty else None
+
+    async def _warn_entries_blocked(self, now_ist: datetime) -> None:
+        """Entries blocked by advisory marks are otherwise only in the log: tell the trader
+        once a day, after two blocked cycles in a row (one failed quote fetch is noise) or
+        from the 15:00 slot on, when the day's entry is near."""
+        day = now_ist.date()
+        if day in self._entries_block_warned:
+            return
+        if self._entries_blocked_streak < 2 and now_ist.time() < time(15, 0):
+            return
+        self._entries_block_warned.add(day)
+        reasons = self._entry_block_reasons or ["advisory marks could not be computed"]
+        body = (
+            "No new entry advice will be sent until this is resolved:\n"
+            + "\n".join(f"- {md_escape(r)}" for r in reasons)
+            + "\nIf you have closed every leg of an advisory, confirm it with "
+            "/closed ID NET-P&L-INR (for example /closed 3 1300). Otherwise check /status."
+        )
+        try:
+            await self.notifier.send_alert("ENTRIES BLOCKED", body, urgent=True)
+        except Exception as exc:
+            self._entries_block_warned.discard(day)
+            logger.error("Entries-blocked notice not delivered: %s", exc)
 
     def _tracked_as_positions(
         self, now_ist: datetime, tracker: AdvisoryTracker | None = None
@@ -704,10 +777,16 @@ class TradingEngineOrchestrator:
         if self.paused_entries:
             blocked = "Advisory cycles paused by operator"
         elif not await self._refresh_advisory_marks(now_ist):
+            self._entries_blocked_streak += 1
             blocked = (
                 "Entry blocked: unresolved entry/exit or missing executable advisory marks; "
                 "check broker positions and /status."
             )
+            if self._entry_block_reasons:
+                blocked += " (" + "; ".join(self._entry_block_reasons) + ")"
+            await self._warn_entries_blocked(now_ist)
+        else:
+            self._entries_blocked_streak = 0
         if blocked is not None:
             result = CycleResult(timestamp=now_ist, notes=[blocked])
             if self.shadow is not None:
