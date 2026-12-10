@@ -89,8 +89,11 @@ async def test_shadow_book_enters_and_exits_silently(tmp_path: Path) -> None:
     assert _rows(never_db, "SELECT COUNT(*) FROM shadow_signals") == [(0,)]
 
     # the next cycle neither re-enters the shadow book nor alerts again
+    # (the fake feed has no quotes for the live legs, so live entries are blocked from 15:00
+    # and live tells the trader once with ENTRIES BLOCKED; that is not a trade alert)
     again = await orch.run_decision_cycle(now_ist=NOW + timedelta(minutes=15))
-    assert again.advisories == [] and len(sent) == 1
+    assert again.advisories == []
+    assert len([m for m in sent if "ENTRIES BLOCKED" not in m]) == 1
     assert len(_rows(copy_db, "SELECT * FROM tracked_advisories")) == 1
 
     # premium target next morning: live alerts (and waits for /closed); shadow closes itself
@@ -103,7 +106,9 @@ async def test_shadow_book_enters_and_exits_silently(tmp_path: Path) -> None:
     assert [a.advisory_id for a in alerts] == [live_trade.advisory_id]
     # only the live exit alert went to Telegram (the fake feed has no 5m bars for this day,
     # so live also sends its usual one-off EXIT MONITORING BLIND warning)
-    trade_msgs = [m for m in sent if "EXIT MONITORING BLIND" not in m]
+    trade_msgs = [
+        m for m in sent if "EXIT MONITORING BLIND" not in m and "ENTRIES BLOCKED" not in m
+    ]
     assert len(trade_msgs) == 2 and "PREMIUM TARGET" in trade_msgs[-1]
     assert orch.advisory_tracker.get_advisory(live_trade.advisory_id).status == "EXIT_REQUESTED"
     ((status, outcome, reason, pnl),) = _rows(

@@ -110,6 +110,35 @@ def money_pnl(
     return round((val + entry) * qty, 0), entry, val
 
 
+def settlement_pnl(
+    legs: list[dict[str, Any]], lots: int, underlying_close: float | None
+) -> tuple[float, float, float] | None:
+    """(P&L INR, entry cash/unit, settlement value/unit) of a structure whose contracts have
+    expired. NSE index options cash-settle at the index close on expiry day, so each leg is
+    worth its intrinsic value there; no quote exists to mark them any more. None without legs
+    or a usable close."""
+    if (
+        not legs
+        or lots <= 0
+        or underlying_close is None
+        or not math.isfinite(underlying_close)
+        or underlying_close <= 0
+    ):
+        return None
+    entry = entry_cash_per_unit(legs)
+    qty = legs_quantity(legs, lots)
+    if entry is None or qty <= 0:
+        return None
+    total = 0.0
+    for leg in legs:
+        strike = float(leg["strike"])
+        call = str(leg["option_type"]).upper() == "CE"
+        intrinsic = max(0.0, underlying_close - strike if call else strike - underlying_close)
+        ratio = int(leg.get("ratio", 1) or 1)
+        total += intrinsic * ratio if leg["side"] == "BUY" else -intrinsic * ratio
+    return round((total + entry) * qty, 0), entry, total
+
+
 def _money_text(money: tuple[float, float, float] | None, lots: int) -> str:
     if money is None:
         return ""
