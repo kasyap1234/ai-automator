@@ -133,9 +133,9 @@ async def test_shadow_only_symbol_is_fetched_and_scored_without_touching_live(
     fetched: list[str] = []
     real_context = orch.rules_engine._context  # type: ignore[union-attr]
 
-    async def spy(sym, now, benchmark=None):
+    async def spy(sym, now):
         fetched.append(sym)
-        return await real_context(sym, now, benchmark)
+        return await real_context(sym, now)
 
     orch.rules_engine._context = spy  # type: ignore[union-attr,method-assign]
     res = await orch.run_decision_cycle(now_ist=NOW)

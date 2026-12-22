@@ -5,7 +5,14 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from ai_automator.config import AppConfig, CollateralConfig, RiskConfig, load_config
+from ai_automator.config import (
+    AppConfig,
+    CollateralConfig,
+    RiskConfig,
+    RuntimeConfig,
+    ShadowBookConfig,
+    load_config,
+)
 
 
 def test_load_default_settings_yaml() -> None:
@@ -34,3 +41,11 @@ def test_invalid_time_windows_rejected() -> None:
 def test_default_app_config_valid() -> None:
     cfg = AppConfig()
     assert cfg.runtime.rules_strategies is None
+
+
+def test_removed_strategies_are_rejected_by_config():
+    for name in ("TREND_ORB", "CALENDAR", "SWING_CREDIT_L2"):
+        with pytest.raises(ValidationError):
+            RuntimeConfig(rules_strategies=[name])
+        with pytest.raises(ValidationError):
+            ShadowBookConfig(name="X", strategies=[name])

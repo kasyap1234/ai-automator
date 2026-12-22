@@ -1,5 +1,7 @@
 # MCX Mini/Micro Trend-Following Backtest, 2026-12-05
 
+> **Code removed 2026-12-22** (rejected). To reproduce, check out commit 3915077.
+
 **Verdict: Fail / Do not deploy.** Across 16+ years (2010–2026) on INR 4L capital (pure trading returns, excluding pledge yield), none of the five pre-registered daily trend-following strategies on MCX Mini/Micro futures (`CRUDEOILM`, `NATGASMINI`, `GOLDTEN`, `SILVERMIC`) deliver a durable risk-adjusted return boost over the live NSE book (`SWING_CREDIT + FAR_STRANGLE`). Live `config/settings.yaml` is unchanged.
 
 ## 1. Method & Cost Model (`ai_automator.backtest.mcx_trend`)

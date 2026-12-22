@@ -12,7 +12,7 @@ from datetime import date, datetime
 
 import pandas as pd
 
-from ai_automator.backtest.engine import INDEX_SYMBOLS, build_plan_from_intent
+from ai_automator.backtest.engine import build_plan_from_intent
 from ai_automator.config import LiquidityConfig
 from ai_automator.data.provider import MarketDataProvider
 from ai_automator.execution_models import TradePlan
@@ -103,18 +103,8 @@ class RulesDecisionEngine:
         key = (symbol, strategy)
         self.memory.fired[key] = self.memory.fired.get(key, 0) + 1
 
-    async def _benchmark_change(self, now: datetime) -> float | None:
-        d5 = await self.provider.get_candles("NIFTY", "5m", limit=5, as_of=now)
-        d1 = await self.provider.get_candles("NIFTY", "1d", limit=5, as_of=now)
-        d5 = _closed_only(d5, "5m", now) if not d5.empty else d5
-        d1 = _closed_only(d1, "1d", now) if not d1.empty else d1
-        if d5.empty or d1.empty:
-            return None
-        prev = float(d1["close"].iloc[-1])
-        return (float(d5["close"].iloc[-1]) - prev) / prev * 100.0 if prev else None
-
     async def _context(
-        self, symbol: str, now: datetime, benchmark: float | None = None
+        self, symbol: str, now: datetime
     ) -> tuple[MarketContext | None, pd.DataFrame]:
         frames = {}
         for tf, limit in (("5m", 400), ("15m", 400), ("1h", 200), ("1d", 300)):
@@ -131,7 +121,6 @@ class RulesDecisionEngine:
             if snap is not None:
                 snaps.append(snap)
         chain = chain_to_frame(snaps)
-        is_index = symbol in INDEX_SYMBOLS
         ctx = build_context(
             symbol,
             now,
@@ -140,8 +129,6 @@ class RulesDecisionEngine:
             frames["1h"],
             frames["1d"],
             chain,
-            is_index=is_index,
-            benchmark_change_pct=None if is_index else benchmark,
         )
         return ctx, chain
 
@@ -156,7 +143,6 @@ class RulesDecisionEngine:
                     25,
                     p.pp_dte[0],
                     p.tp_dte[0],
-                    p.bc_dte[0],
                     p.mc_dte[0],
                     max(p.st_expiry_min_dte, p.st_min_dte),
                 }
@@ -183,14 +169,9 @@ class RulesDecisionEngine:
         # the cycle's market inputs, kept so shadow books can be scored on the same data
         self.last_inputs: list[tuple[MarketContext, pd.DataFrame]] = []
         self.last_inputs_at: datetime | None = now
-        try:
-            benchmark = await self._benchmark_change(now)
-        except Exception as exc:
-            logger.warning("Benchmark change unavailable: %s", exc)
-            benchmark = None
         for sym in symbols:
             try:
-                ctx, chain = await self._context(sym, now, benchmark)
+                ctx, chain = await self._context(sym, now)
             except Exception as exc:
                 logger.warning("Rules context for %s failed: %s", sym, exc)
                 continue

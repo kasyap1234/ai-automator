@@ -1,5 +1,7 @@
 # Equity factors on NSE stock futures, 2026-12-05
 
+> **Code removed 2026-12-22** (rejected). To reproduce, check out commit 3915077.
+
 **Verdict: fail. Do not build.** Momentum, 5-day reversal and 52-week-high long/short books on NSE stock
 futures earn at most +5%/yr on dev (2011-19) at 50% drawdown, turn negative on confirmation, and need
 INR 10-25 lakh just to hold 5-15 names. Live `config/settings.yaml` is unchanged.

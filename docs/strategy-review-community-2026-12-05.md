@@ -1,5 +1,7 @@
 # Community strategies backtest, 2026-12-05
 
+> **Code removed 2026-12-22** (rejected). To reproduce, check out commit 3915077.
+
 Two strategies that experienced Indian options traders describe on TradingQnA and Reddit,
 tested with the same engine, live parity and capital as the live book. **Neither passed.**
 Both stay off. The live book is unchanged.

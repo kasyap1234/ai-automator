@@ -15,8 +15,11 @@ Upstox Black-Scholes backfill. What runs live today:
 - Symbols: `rules_symbols` (NIFTY, BANKNIFTY).
 - Deployment: a systemd service on a GCP VM (`deploy/README.md`).
 
-The intraday playbook strategies, the MIS squareoff and the 0DTE scripts are still in the code
-for backtests and research, even though none of them run live.
+The playbook holds only the live strategy and the ones scored by shadow books. Rejected
+strategies (intraday, calendars, condor variants, the SWING_CREDIT ladder) and the MCX and
+stock-factor research scripts were removed on 2026-12-22: their code is at commit 3915077 and
+their results in `docs/strategy-review-*.md`. The MIS squareoff path in the live daemon and the
+0DTE scripts are still in the code; no live strategy uses them.
 
 ## Commands
 
@@ -51,7 +54,6 @@ uv run python -m ai_automator.data.nse_bhavcopy build     # -> data/nse_bhavcopy
 uv run python -m ai_automator.backtest.far_strangle NIFTY,BANKNIFTY <stop_slip> <entry_haircut>
 uv run python -m ai_automator.backtest.ohlc_straddle
 uv run python -m ai_automator.backtest.zero_dte_check ...
-uv run --with yfinance python -m ai_automator.backtest.mcx_trend --fetch   # then --report
 ```
 Multi-year playbook backtests have no CLI. Call
 `run_playbook_backtest(DailyMarket(dataset, symbols=...), app_cfg, EngineConfig(params=PlaybookParams(enabled=...)))`
@@ -77,12 +79,12 @@ a strategy, change the playbook and the backtest follows. Do not fork logic into
 - Stops are checked only at the open and the close.
 - The module docstring lists every approximation. Read it before you interpret results.
 - Other `backtest/*.py` modules are standalone research scripts for single strategies (0DTE,
-  far strangle, MCX).
+  far strangle).
 
 **Books and naked risk.**
 - `book_of(strategy)` maps each strategy to a position slot per underlying: premium,
   directional, naked, and others. Strategies in different books can be open together.
-- `BACKTEST_ONLY` strategies are rejected by config validation for live and shadow use.
+- Config validation rejects strategy names that are not in the playbook.
 - Undefined-risk strategies pass the gate only if listed in `risk.naked_strategies`.
   `risk.max_crash_loss_pct` caps the loss of all open structures together in a one-way gap.
 

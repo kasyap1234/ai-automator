@@ -41,28 +41,13 @@ def _ctx(**kw) -> MarketContext:
         now=NOW,
         spot=24_200.0,
         atr15=30.0,
-        ema9_15=24_180.0,
-        ema21_15=24_150.0,
         h1_trend=1,
         d_trend=1,
         day_open=24_120.0,
-        orb_high=24_160.0,
-        orb_low=24_100.0,
-        sess_high=24_210.0,
-        sess_low=24_100.0,
-        twap=24_150.0,
-        rsi5=60.0,
-        last5_open=24_190.0,
-        last5_close=24_200.0,
-        prev_close=24_100.0,
-        gap_pct=0.08,
         avg_range_pct_5d=1.0,
         avg_range_pct_20d=1.0,
-        trendiness=0.7,
         minutes_since_open=30,
         atm_iv=15.0,
-        call_wall=24_600.0,
-        put_wall=23_800.0,
         dte=4,
         expiry=date(2026, 11, 30),
         strike_step=50.0,
@@ -74,68 +59,28 @@ def _ctx(**kw) -> MarketContext:
 ONLY = lambda *names: replace(PlaybookParams(), enabled=names)  # noqa: E731
 
 
-def test_trend_orb_fires_bullish_with_atr_floor_and_2r_target() -> None:
-    out = generate_intents(_ctx(), DayMemory(), ONLY("TREND_ORB"))
-    assert len(out) == 1
-    intent, violations = out[0]
-    assert violations == []
-    assert intent.direction == PositionDirection.BULLISH
-    assert intent.stop_low <= 24_200.0 - 30.0  # >= 1x ATR15 away
-    risk = 24_200.0 - intent.stop_low
-    assert intent.target == pytest.approx(24_200.0 + 2.0 * risk)
+def _debit_intent(**params):
+    """A bullish SWING_TREND breakout, as a debit spread on the front expiry of ``_chain``."""
+    ctx = _ctx(minutes_since_open=335, d_high20=24_050.0, d_low20=23_500.0, d_atr=200.0)
+    p = replace(ONLY("SWING_TREND"), **{"st_expiry_min_dte": 0, "st_width_steps": 4, **params})
+    ((intent, _),) = generate_intents(ctx, DayMemory(), p)
+    return intent
 
 
-def test_trend_orb_routed_off_in_low_iv_and_after_1030() -> None:
-    assert generate_intents(_ctx(atm_iv=11.0), DayMemory(), ONLY("TREND_ORB")) == []
-    assert generate_intents(_ctx(minutes_since_open=90), DayMemory(), ONLY("TREND_ORB")) == []
-
-
-def test_checklist_blocks_fighting_both_trends_wall_and_repeat_failure() -> None:
-    p = ONLY("TREND_ORB")
-    intent, _ = generate_intents(_ctx(), DayMemory(), p)[0]
+def test_checklist_blocks_fighting_both_trends_event_and_repeat_failure() -> None:
+    p = ONLY("SWING_TREND")
+    intent = _debit_intent()
     # C2: long into both 1d and 1h downtrends
     assert any(
         v.startswith("C2")
         for v in checklist_violations(intent, _ctx(d_trend=-1, h1_trend=-1), DayMemory(), None, p)
     )
-    # C3: call wall closer than 1R
-    assert any(
-        v.startswith("C3")
-        for v in checklist_violations(intent, _ctx(call_wall=24_210.0), DayMemory(), None, p)
-    )
-    # C3 is keyed on an explicit set, not the "TREND" name prefix
-    renamed = replace(intent, strategy="TREND_SOMETHING_NEW")
-    assert not any(
-        v.startswith("C3")
-        for v in checklist_violations(renamed, _ctx(call_wall=24_210.0), DayMemory(), None, p)
-    )
     # C4: same setup already stopped out today
-    mem = DayMemory(stopped={("NIFTY", "TREND_ORB", "BULLISH")})
+    mem = DayMemory(stopped={("NIFTY", "SWING_TREND", "BULLISH")})
     assert any(v.startswith("C4") for v in checklist_violations(intent, _ctx(), mem, None, p))
     # C1: HIGH macro event within the block window
     ev = [EventWindow(when=NOW + timedelta(minutes=30), scope="MACRO", severity="HIGH")]
     assert any(v.startswith("C1") for v in checklist_violations(intent, _ctx(), DayMemory(), ev, p))
-
-
-def test_range_fade_needs_stretch_rsi_and_reversal_bar() -> None:
-    ctx = _ctx(
-        minutes_since_open=120,
-        trendiness=0.3,
-        spot=24_200.0,
-        twap=24_150.0,
-        rsi5=72.0,
-        last5_open=24_210.0,
-        last5_close=24_200.0,
-        d_trend=0,
-        h1_trend=0,
-    )
-    ((intent, violations),) = generate_intents(ctx, DayMemory(), ONLY("RANGE_FADE"))
-    assert violations == []
-    assert intent.direction == PositionDirection.BEARISH and intent.target == 24_150.0
-    # no reversal bar -> no fade
-    assert (
-        generate_intents(replace(ctx, last5_close=24_215.0), DayMemory(), ONLY("RANGE_FADE")) == []
-    )
 
 
 @pytest.mark.parametrize(
@@ -204,7 +149,7 @@ def _chain(spot: float = 24_200.0, expiry: str = "2026-11-30") -> pd.DataFrame:
 
 def test_build_plan_debit_spread_and_iron_condor() -> None:
     t = pd.Timestamp(NOW)
-    ((debit, _),) = generate_intents(_ctx(), DayMemory(), ONLY("TREND_ORB"))
+    debit = _debit_intent()
     plan = build_plan_from_intent(debit, _chain(), t)
     assert plan.action == TradeAction.DEBIT_SPREAD
     assert [leg.strike for leg in plan.legs] == [24_200.0, 24_400.0]  # ATM / +4 strikes
@@ -236,7 +181,6 @@ def test_build_context_point_in_time() -> None:
         None,
     )
     assert ctx is not None
-    assert ctx.orb_high == 102.0 and ctx.orb_low == 98.0
     assert ctx.spot == pytest.approx(104.0)
     assert ctx.minutes_since_open == 40
 
@@ -246,7 +190,7 @@ def _gate() -> RiskGate:
 
 
 def test_gate_product_windows_and_locks() -> None:
-    ((debit, _),) = generate_intents(_ctx(), DayMemory(), ONLY("TREND_ORB"))
+    debit = _debit_intent()
     plan = build_plan_from_intent(debit, _chain(), pd.Timestamp(NOW))
     acct = AccountMarginSnapshot(
         timestamp=NOW,
@@ -308,7 +252,7 @@ def test_tracker_carries_positional_overnight_and_exits_on_expiry_day(tmp_path) 
 
 
 def test_positional_premium_and_directional_books_coexist() -> None:
-    ((debit, _),) = generate_intents(_ctx(), DayMemory(), ONLY("TREND_ORB"))
+    debit = _debit_intent()
     plan = build_plan_from_intent(debit, _chain(), pd.Timestamp(NOW))
     late = NOW.replace(hour=14, minute=50)
     acct = AccountMarginSnapshot(
@@ -339,7 +283,7 @@ def test_positional_premium_and_directional_books_coexist() -> None:
     assert not gate.evaluate_entry(second_premium, acct, state, [premium_open], late).approved
 
 
-def test_swing_trend_uses_later_expiry_and_ensemble_books() -> None:
+def test_swing_trend_uses_later_expiry_and_its_own_book() -> None:
     from ai_automator.strategies.playbook import book_of
 
     ctx = _ctx(minutes_since_open=335, d_high20=24_050.0, d_low20=23_500.0, d_atr=200.0, dte=4)
@@ -353,12 +297,7 @@ def test_swing_trend_uses_later_expiry_and_ensemble_books() -> None:
     chain = pd.concat([_chain(expiry="2026-11-30"), _chain(expiry="2026-12-08")])
     plan = build_plan_from_intent(intent, chain, pd.Timestamp(NOW))
     assert plan is not None and {leg.expiry for leg in plan.legs} == {date(2026, 12, 8)}
-    # ensemble members get their own directional books so they can stack on one index
-    assert {book_of(n) for n in ("SWING_TREND", "SWING_TREND_10", "SWING_TREND_55")} == {
-        "directional",
-        "directional10",
-        "directional55",
-    }
+    assert book_of("SWING_TREND") == "directional" != book_of("SWING_CREDIT")
 
 
 def test_premium_event_block_only_hits_positional_credit() -> None:
@@ -515,16 +454,6 @@ def test_review_2026_11_30_switches_and_new_regime_strategies() -> None:
     term_p = replace(ONLY("MONTHLY_PUT"), rp_term_iv=True)
     ((term, _),) = generate_intents(ctx, DayMemory(), term_p)
     assert term.short_put > front.short_put  # lower IV of the traded expiry -> closer strike
-    # CRASH_PUT: high vol, below SMA50, fresh 20d low, red day -> bear put debit spread
-    crash = dict(
-        er20=0.4, sma50=25_000.0, hv20=30.0, hv_pctile=0.9, d_low20=24_300.0,
-        d_high20=25_500.0, day_open=24_400.0, dte=6,
-    )
-    ((cp, _),) = generate_intents(_ctx(**base, **crash), DayMemory(), ONLY("CRASH_PUT"))
-    assert cp.direction == PositionDirection.BEARISH and cp.structure == "debit_spread"
-    assert cp.book == "directional_c" and cp.stop_high == pytest.approx(24_400.0)
-    green = _ctx(**base, **{**crash, "day_open": 24_100.0})
-    assert generate_intents(green, DayMemory(), ONLY("CRASH_PUT")) == []
 
 
 def test_build_context_records_atm_iv_per_expiry() -> None:
