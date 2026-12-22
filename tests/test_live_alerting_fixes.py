@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import gzip
 import json
-from dataclasses import replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,7 +11,7 @@ from types import SimpleNamespace
 import httpx
 import pandas as pd
 import pytest
-from test_rules_playbook import NOW, ONLY, _chain, _ctx
+from test_rules_playbook import NOW, ONLY, _chain, _ctx, _debit_intent
 
 from ai_automator.backtest.engine import build_plan_from_intent
 from ai_automator.config import RuntimeConfig, TelegramConfig, UpstoxConfig
@@ -350,9 +349,7 @@ def test_small_account_min_one_lot_within_hard_cap() -> None:
     from ai_automator.risk.gate import RiskGate
 
     # 8-strike spread: its one-lot cost sits between the scaled budget and the 7% cap
-    params = replace(ONLY("TREND_ORB"), trend_width_steps=8)
-    ((debit, _),) = generate_intents(_ctx(), DayMemory(), params)
-    plan = build_plan_from_intent(debit, _chain(), pd.Timestamp(NOW))
+    plan = build_plan_from_intent(_debit_intent(st_width_steps=8), _chain(), pd.Timestamp(NOW))
     plan = plan.model_copy(update={"position_size_scale": 0.2})
     acct = AccountMarginSnapshot(
         timestamp=NOW, cash_balance_inr=400_000.0, liquidbees_value_inr=0, niftybees_value_inr=0

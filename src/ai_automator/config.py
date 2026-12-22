@@ -80,8 +80,6 @@ class RiskConfig(BaseModel):
     consecutive_loss_size_multiplier: float = Field(default=0.5, gt=0.0, le=1.0)
     # Pre-entry level hygiene (0 disables). Backtests on recorded NIFTY/BANKNIFTY chains showed
     # stops inside 1x ATR(15m) get wicked out and sub-2R targets cap winners too early.
-    min_stop_atr_mult: float = Field(default=1.0, ge=0.0, le=5.0)
-    min_target_r: float = Field(default=2.0, ge=0.0, le=10.0)
     # Small accounts: when a strategy's weighted budget cannot afford one lot, still approve
     # 1 lot if that lot's max loss is <= this % of capital (0 = off, the backtested behaviour)
     min_one_lot_max_risk_pct: float = Field(default=0.0, ge=0.0, le=10.0)
@@ -143,14 +141,11 @@ class ShadowBookConfig(BaseModel):
     def _known(self) -> ShadowBookConfig:
         from dataclasses import fields
 
-        from ai_automator.strategies.playbook import BACKTEST_ONLY, STRATEGIES, PlaybookParams
+        from ai_automator.strategies.playbook import STRATEGIES, PlaybookParams
 
         unknown = [s for s in self.strategies if s not in STRATEGIES]
         if unknown:
             raise ValueError(f"shadow book {self.name}: unknown strategies {unknown}")
-        offline = [s for s in self.strategies if s in BACKTEST_ONLY]
-        if offline:
-            raise ValueError(f"shadow book {self.name}: {offline} are backtest-only")
         from ai_automator.backtest.engine import INDEX_SYMBOLS
 
         if self.symbols is not None:
@@ -184,16 +179,13 @@ class RuntimeConfig(BaseModel):
     shadow_dir: str = "data/shadow"
 
     @model_validator(mode="after")
-    def _no_backtest_only_live(self) -> RuntimeConfig:
-        from ai_automator.strategies.playbook import BACKTEST_ONLY, STRATEGIES
+    def _known_strategies(self) -> RuntimeConfig:
+        from ai_automator.strategies.playbook import STRATEGIES
 
         # a typo would otherwise load and then raise KeyError in every decision cycle
         unknown = [s for s in self.rules_strategies or [] if s not in STRATEGIES]
         if unknown:
             raise ValueError(f"rules_strategies {unknown} are not known strategies")
-        offline = [s for s in self.rules_strategies or [] if s in BACKTEST_ONLY]
-        if offline:
-            raise ValueError(f"rules_strategies {offline} are backtest-only")
         return self
 
     @model_validator(mode="after")

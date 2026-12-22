@@ -27,16 +27,6 @@ def _atr(df: pd.DataFrame, n: int = 14) -> float:
     return float(tr.ewm(alpha=1.0 / n, adjust=False).mean().iloc[-1])
 
 
-def _rsi(close: pd.Series, n: int = 14) -> float:
-    if len(close) < n + 1:
-        return 50.0
-    delta = close.diff()
-    up = delta.clip(lower=0).ewm(alpha=1.0 / n, adjust=False).mean()
-    down = (-delta.clip(upper=0)).ewm(alpha=1.0 / n, adjust=False).mean()
-    rs = up.iloc[-1] / down.iloc[-1] if down.iloc[-1] > 0 else np.inf
-    return float(100.0 - 100.0 / (1.0 + rs))
-
-
 def _trend(close: float, ema: float, buffer: float) -> int:
     if close > ema + buffer:
         return 1
@@ -90,43 +80,20 @@ class MarketContext:
     now: datetime
     spot: float
     atr15: float
-    ema9_15: float
-    ema21_15: float
     h1_trend: int  # +1 / -1 / 0 : last closed 1h bar vs EMA20(1h)
     d_trend: int  # +1 / -1 / 0 : previous daily close vs EMA20(1d), prior sessions only
     day_open: float
-    orb_high: float | None
-    orb_low: float | None
-    sess_high: float
-    sess_low: float
-    twap: float  # session mean of 5m typical price (index has no volume -> no VWAP)
-    rsi5: float
-    last5_open: float
-    last5_close: float
-    prev_close: float | None
-    gap_pct: float
     avg_range_pct_5d: float  # mean (H-L)/O of the 5 prior sessions
     avg_range_pct_20d: float
-    trendiness: float  # |spot-open| / session range so far (1 = trend, 0 = chop)
     minutes_since_open: int
     atm_iv: float | None
-    call_wall: float | None  # strike with max CE OI above spot
-    put_wall: float | None  # strike with max PE OI below spot
     dte: int | None
     expiry: date | None
     strike_step: float
     d_atr: float = 0.0  # ATR(14) of prior daily bars
     d_high20: float | None = None  # prior 20-session high / low (breakout references)
     d_low20: float | None = None
-    d_high10: float | None = None
-    d_low10: float | None = None
-    d_high5: float | None = None
     d_low5: float | None = None
-    d_high55: float | None = None
-    d_low55: float | None = None
-    is_index: bool = True
-    day_change_pct: float = 0.0  # spot vs previous close
-    rs_vs_index: float | None = None  # day_change_pct minus the benchmark's (stocks)
     er20: float | None = None
     sma50: float | None = None
     hv20: float | None = None
@@ -169,10 +136,6 @@ class MarketContext:
             return 1.0
         return self.avg_range_pct_5d / self.avg_range_pct_20d
 
-    @property
-    def day_range(self) -> float:
-        return self.sess_high - self.sess_low
-
 
 def _valid_iv(iv: pd.Series) -> pd.Series:
     """Positive, finite IVs only (a feed's 0.0 means "no IV", not zero volatility)."""
@@ -197,8 +160,6 @@ def build_context(
     c1h: pd.DataFrame,
     c1d: pd.DataFrame,
     chain: pd.DataFrame | None,
-    is_index: bool = True,
-    benchmark_change_pct: float | None = None,
 ) -> MarketContext | None:
     """Compute the point-in-time context. Frames: CLOSED bars only, indexed by bar start."""
     today = pd.Timestamp(now).date()
@@ -211,8 +172,6 @@ def build_context(
 
     spot = float(t5["close"].iloc[-1])
     atr15 = _atr(c15.tail(60), 14)
-    ema9 = float(_ema(c15["close"], 9).iloc[-1])
-    ema21 = float(_ema(c15["close"], 21).iloc[-1])
 
     h1_trend = 0
     if len(c1h) >= 20:
@@ -221,7 +180,6 @@ def build_context(
 
     prior_d = c1d[c1d.index.date < today] if not c1d.empty else c1d
     d_trend = 0
-    prev_close = None
     avg5 = avg20 = 0.0
     if len(prior_d) >= 5:
         prev_close = float(prior_d["close"].iloc[-1])
@@ -233,20 +191,9 @@ def build_context(
             d_trend = _trend(prev_close, d_ema, 0.002 * prev_close)
 
     day_open = float(t5["open"].iloc[0])
-    orb_high = orb_low = None
-    first = t15.iloc[0]
-    if pd.Timestamp(t15.index[0]).hour == 9 and pd.Timestamp(t15.index[0]).minute == 15:
-        orb_high, orb_low = float(first["high"]), float(first["low"])
-    sess_high = float(t5["high"].max())
-    sess_low = float(t5["low"].min())
-    typical = (t5["high"] + t5["low"] + t5["close"]) / 3.0
-    twap = float(typical.mean())
-    rng_today = sess_high - sess_low
-    trendiness = abs(spot - day_open) / rng_today if rng_today > 0 else 0.0
-    gap_pct = (day_open - prev_close) / prev_close * 100.0 if prev_close else 0.0
     mins = (pd.Timestamp(now).hour * 60 + pd.Timestamp(now).minute) - (9 * 60 + 15)
 
-    atm_iv = call_wall = put_wall = None
+    atm_iv = None
     dte = None
     expiry = None
     step = 50.0
@@ -270,13 +217,6 @@ def build_context(
             atm_ivs = _valid_iv(atm_rows["iv"]) if "iv" in atm_rows else None
             if atm_ivs is not None and not atm_ivs.empty:
                 atm_iv = float(atm_ivs.mean())
-            if "oi" in sub:
-                ce = sub[(sub["option_type"] == "CE") & (sub["strike"] > spot)]
-                pe = sub[(sub["option_type"] == "PE") & (sub["strike"] < spot)]
-                if not ce.empty and ce["oi"].max() > 0:
-                    call_wall = float(ce.loc[ce["oi"].idxmax(), "strike"])
-                if not pe.empty and pe["oi"].max() > 0:
-                    put_wall = float(pe.loc[pe["oi"].idxmax(), "strike"])
         if "iv" in chain:
             for e in exps:
                 es = chain[chain["expiry"] == e]
@@ -288,61 +228,27 @@ def build_context(
     d_atr = _atr(prior_d.tail(40), 14) if len(prior_d) >= 5 else 0.0
     d_high20 = float(prior_d["high"].tail(20).max()) if len(prior_d) >= 20 else None
     d_low20 = float(prior_d["low"].tail(20).min()) if len(prior_d) >= 20 else None
-    d_high10 = float(prior_d["high"].tail(10).max()) if len(prior_d) >= 10 else None
-    d_low10 = float(prior_d["low"].tail(10).min()) if len(prior_d) >= 10 else None
-    d_high5 = float(prior_d["high"].tail(5).max()) if len(prior_d) >= 5 else None
     d_low5 = float(prior_d["low"].tail(5).min()) if len(prior_d) >= 5 else None
-    d_high55 = float(prior_d["high"].tail(55).max()) if len(prior_d) >= 55 else None
-    d_low55 = float(prior_d["low"].tail(55).min()) if len(prior_d) >= 55 else None
-    day_chg = (spot - prev_close) / prev_close * 100.0 if prev_close else 0.0
-    rs = (
-        day_chg - benchmark_change_pct
-        if benchmark_change_pct is not None and not is_index
-        else None
-    )
 
     return MarketContext(
         symbol=symbol,
         now=now,
         spot=spot,
         atr15=atr15,
-        ema9_15=ema9,
-        ema21_15=ema21,
         h1_trend=h1_trend,
         d_trend=d_trend,
         day_open=day_open,
-        orb_high=orb_high,
-        orb_low=orb_low,
-        sess_high=sess_high,
-        sess_low=sess_low,
-        twap=twap,
-        rsi5=_rsi(c5["close"].tail(60), 14),
-        last5_open=float(t5["open"].iloc[-1]),
-        last5_close=spot,
-        prev_close=prev_close,
-        gap_pct=gap_pct,
         avg_range_pct_5d=avg5,
         avg_range_pct_20d=avg20,
-        trendiness=trendiness,
         minutes_since_open=mins,
         atm_iv=atm_iv,
-        call_wall=call_wall,
-        put_wall=put_wall,
         dte=dte,
         expiry=expiry,
         strike_step=step,
         d_atr=d_atr,
         d_high20=d_high20,
         d_low20=d_low20,
-        d_high10=d_high10,
-        d_low10=d_low10,
-        d_high5=d_high5,
         d_low5=d_low5,
-        d_high55=d_high55,
-        d_low55=d_low55,
-        is_index=is_index,
-        day_change_pct=day_chg,
-        rs_vs_index=rs,
         expiries=exps_all,
         expiry_ivs=tuple(expiry_ivs),
         sessions_to_expiry=_sessions_to_expiry(now.date(), expiry),

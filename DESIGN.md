@@ -32,7 +32,7 @@ without alerts as shadow books (`docs/shadow-books.md`).
 One strategy implementation serves live trading and backtests:
 
 1. `strategies/playbook.py`: `build_context` → `generate_intents` → `build_plan_from_intent`,
-   plus a coded checklist (event risk, trend conflict, OI wall room, repeat stop-outs).
+   plus a coded checklist (event risk, trend conflict, repeat stop-outs).
 2. `risk/gate.py` `RiskGate` sizes and approves every plan:
    - per-trade and daily loss limits;
    - concurrency and correlation limits;

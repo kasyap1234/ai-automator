@@ -579,17 +579,6 @@ class DailyMarket:
                 per.append((ed, iv))
         return front, dte, exp, step, tuple(per)
 
-    def day_change_pct(self, sym: str, now: pd.Timestamp) -> float | None:
-        bar = self.daily.get(sym)
-        d = now.date()
-        if bar is None or d not in bar.index:
-            return None
-        prior = bar[bar.index < d]
-        if prior.empty:
-            return None
-        prev = float(prior["close"].iloc[-1])
-        return (float(bar.at[d, "close"]) - prev) / prev * 100.0
-
     def context(self, sym: str, now: pd.Timestamp) -> MarketContext | None:
         if (now.hour, now.minute) != CLOSE_T:
             return None  # only positional (near-close) decisions are modelled
@@ -621,62 +610,26 @@ class DailyMarket:
         h_ref = (float(prior["close"].tail(3).sum()) + mid) / 4.0
         h1_trend = _trend(spot, h_ref, 0.1 * atr15)
         atm_iv, dte, exp, step, expiry_ivs = self._atm_iv(chain, spot, d)
-        call_wall = put_wall = None
-        if exp is not None:
-            sub = chain[chain["expiry"] == exp.isoformat()]
-            ce = sub[(sub["option_type"] == "CE") & (sub["strike"] > spot)]
-            pe = sub[(sub["option_type"] == "PE") & (sub["strike"] < spot)]
-            if not ce.empty and ce["oi"].max() > 0:
-                call_wall = float(ce.loc[ce["oi"].idxmax(), "strike"])
-            if not pe.empty and pe["oi"].max() > 0:
-                put_wall = float(pe.loc[pe["oi"].idxmax(), "strike"])
         day_open = float(today["open"])
-        hi, lo = float(today["high"]), float(today["low"])
-        day_chg = (spot - prev_close) / prev_close * 100.0
-        is_index = sym in INDEX_SYMBOLS
-        bench = None if is_index else self.day_change_pct("NIFTY", now)
         return MarketContext(
             symbol=sym,
             now=now.to_pydatetime(),
             spot=spot,
             atr15=atr15,
-            ema9_15=spot,
-            ema21_15=spot,
             h1_trend=h1_trend,
             d_trend=d_trend,
             day_open=day_open,
-            orb_high=None,
-            orb_low=None,
-            sess_high=hi,
-            sess_low=lo,
-            twap=(hi + lo + spot) / 3.0,
-            rsi5=50.0,
-            last5_open=spot,
-            last5_close=spot,
-            prev_close=prev_close,
-            gap_pct=(day_open - prev_close) / prev_close * 100.0,
             avg_range_pct_5d=float(rng.tail(5).mean()),
             avg_range_pct_20d=float(rng.tail(20).mean()),
-            trendiness=abs(spot - day_open) / (hi - lo) if hi > lo else 0.0,
             minutes_since_open=(CLOSE_T[0] * 60 + CLOSE_T[1]) - (9 * 60 + 15),
             atm_iv=atm_iv,
-            call_wall=call_wall,
-            put_wall=put_wall,
             dte=dte,
             expiry=exp,
             strike_step=step,
             d_atr=d_atr,
             d_high20=float(prior["high"].tail(20).max()),
             d_low20=float(prior["low"].tail(20).min()),
-            d_high10=float(prior["high"].tail(10).max()),
-            d_low10=float(prior["low"].tail(10).min()),
-            d_high5=float(prior["high"].tail(5).max()),
             d_low5=float(prior["low"].tail(5).min()),
-            d_high55=float(prior["high"].tail(55).max()) if len(prior) >= 55 else None,
-            d_low55=float(prior["low"].tail(55).min()) if len(prior) >= 55 else None,
-            is_index=is_index,
-            day_change_pct=day_chg,
-            rs_vs_index=(day_chg - bench) if bench is not None else None,
             expiry_ivs=expiry_ivs,
             sessions_to_expiry=_sessions_to_expiry(d, exp, self.calendar),
             expiries=tuple(

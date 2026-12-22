@@ -42,8 +42,6 @@ risk:
   consecutive_loss_trigger: 2
   consecutive_loss_pause_minutes: 45
   consecutive_loss_size_multiplier: 0.5
-  min_stop_atr_mult: 1.0  # stops closer than 1x ATR(15m) get pushed out before sizing
-  min_target_r: 2.0  # targets below 2R get extended (backtest: 1.5R -> 2R lifted net PnL)
   # Off: on INR 4L this forced 1-lot trades up to 4x their tested weight (mostly SWING_TREND);
   # 2010-19 fell from 5.4%/yr to 3.6%/yr and 2020-Jul24 max DD rose from 17.4% to 20.9%.
   # Signals too big for one lot are skipped instead (the backtested behaviour).

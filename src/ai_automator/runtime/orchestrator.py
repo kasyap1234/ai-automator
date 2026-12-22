@@ -620,11 +620,6 @@ class TradingEngineOrchestrator:
                 f"Stop judged on the 15:15 close; {target_txt}; max hold "
                 f"{intent.max_hold_days} sessions; flatten the session before expiry."
             )
-        if intent.strategy == "RANGE_FADE":
-            return (
-                "Mean-reversion: target session TWAP; stop beyond the session extreme; "
-                "flat by 15:10."
-            )
         return "Stop/target on spot (>= 2R); flat by 15:10 IST."
 
     def _advisory_from(self, rp, verdict: RiskVerdict, now_ist: datetime) -> StrategyAdvisory:

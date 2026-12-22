@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import sqlite3
-from dataclasses import replace
 from datetime import date, datetime
 from types import SimpleNamespace
 
 import pandas as pd
 import pytest
-from test_rules_playbook import IST, NOW, ONLY, _chain, _ctx
+from test_rules_playbook import IST, NOW, _chain, _debit_intent
 
 from ai_automator.backtest.engine import build_plan_from_intent
 from ai_automator.interfaces.telegram import StrategyAdvisory, format_strategy_advisory
@@ -17,7 +16,6 @@ from ai_automator.models import UnderlyingUniverseItem
 from ai_automator.runtime.advisory_tracker import AdvisoryTracker
 from ai_automator.runtime.live_runner import LiveSessionRecorderLoop
 from ai_automator.runtime.orchestrator import TradingEngineOrchestrator
-from ai_automator.strategies.playbook import DayMemory, PlaybookParams, generate_intents
 
 # today's alert: MIDCPNIFTY bull call spread, 1 lot of 120
 MIDCP_LEGS = [
@@ -71,26 +69,6 @@ def _midcp_advisory(**kw) -> StrategyAdvisory:
     )
     base.update(kw)
     return StrategyAdvisory(**base)
-
-
-def test_intraday_strategies_off_by_default_and_only_on_tested_indices() -> None:
-    assert not {"TREND_ORB", "TREND_PULLBACK", "RANGE_FADE", "RS_MOMENTUM"} & set(
-        PlaybookParams().enabled
-    )
-    assert generate_intents(_ctx(symbol="MIDCPNIFTY"), DayMemory(), ONLY("TREND_ORB")) == []
-    ((intent, _),) = generate_intents(_ctx(), DayMemory(), ONLY("TREND_ORB"))
-    assert intent.strategy == "TREND_ORB"
-    everywhere = replace(ONLY("TREND_ORB"), intraday_symbols=None)
-    assert len(generate_intents(_ctx(symbol="MIDCPNIFTY"), DayMemory(), everywhere)) == 1
-
-
-def test_orb_stop_at_far_side_of_range() -> None:
-    # ORB 24100-24160, spot 24200, ATR15 30: the stop sits at the range low, not its midpoint
-    ((far, _),) = generate_intents(_ctx(), DayMemory(), ONLY("TREND_ORB"))
-    assert far.stop_low == pytest.approx(24_100.0)
-    mid_params = replace(ONLY("TREND_ORB"), orb_stop_frac=0.5)
-    ((mid, _),) = generate_intents(_ctx(), DayMemory(), mid_params)
-    assert mid.stop_low == pytest.approx(24_130.0)
 
 
 def test_entry_alert_shows_orders_real_max_loss_and_money_at_stop() -> None:
@@ -283,8 +261,7 @@ def _open_put_spread(units_lots: int, pid: str = "P1"):
 def test_crash_cap_cuts_lots_then_blocks() -> None:
     from ai_automator.risk.stress import plan_stress_legs, side_losses
 
-    ((intent, _),) = generate_intents(_ctx(), DayMemory(), ONLY("TREND_ORB"))
-    plan = build_plan_from_intent(intent, _chain(), pd.Timestamp(NOW))
+    plan = build_plan_from_intent(_debit_intent(), _chain(), pd.Timestamp(NOW))
     plan = plan.model_copy(update={"position_size_scale": 1.0})  # 7% budget: several lots
     per_lot_down, _ = side_losses(plan_stress_legs(plan, 1))
     assert per_lot_down > 0
